@@ -1,4 +1,4 @@
-"""Formal 2/4/6-robot complementary-history CNM experiment."""
+"""Evaluate experience sharing among two, four or six robots with complementary histories."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from .run_reconfigurable_individual_cnm import (
     POLICY_SEEDS,
     _checkpoint,
     _initial_state,
+    goal_state,
     _direct_record,
     _stable_seed,
     _write_csv,
@@ -86,16 +87,17 @@ def _shift_task(
 def _formation_offsets(team_size: int, task: ReconfigurableTask) -> np.ndarray:
     """Scene-registered lanes that respect each task's corridor width."""
 
+    # In R14, 0.40 m between lane centers keeps both vehicles clear of the pillar.
     if task.task_id == "R14_CDB_position_shift":
         if team_size == 2:
-            return np.asarray(((0.0, -0.40, 0.0), (0.0, 0.40, 0.0)))
+            return np.asarray(((0.0, -0.20, 0.0), (0.0, 0.20, 0.0)))
         if team_size == 4:
             return np.asarray(tuple(
-                (0.0, y, z) for z in (-0.40, 0.40) for y in (-0.40, 0.40)
+                (0.0, y, z) for z in (-0.40, 0.40) for y in (-0.20, 0.20)
             ))
         if team_size == 6:
             return np.asarray(tuple(
-                (0.0, y, z) for z in (-0.30, 0.30, 0.90) for y in (-0.40, 0.40)
+                (0.0, y, z) for z in (-0.30, 0.30, 0.90) for y in (-0.20, 0.20)
             ))
 
     if team_size == 2:
@@ -111,6 +113,14 @@ def _formation_offsets(team_size: int, task: ReconfigurableTask) -> np.ndarray:
     raise ValueError(f"unregistered collective team size: {team_size}")
 
 
+def _scene(task, size, ray_count=24):
+    return CNMSwarmEnv(EnvConfig(
+        num_drones=size, ray_count=ray_count, neighbor_k=min(5, size-1), episode_seconds=70.,
+        scenario="reconfigurable_industrial", reconfigurable_task_id=task.task_id,
+        arena_length=32., arena_width=40.,
+    ))
+
+
 def _partition_histories(
     sources: list[CNMLibrary], team_size: int, task: ReconfigurableTask
 ) -> tuple[list[CNMLibrary], list[dict[str, Any]], str]:
@@ -118,6 +128,7 @@ def _partition_histories(
 
     histories: list[CNMLibrary] = []
     audit: list[dict[str, Any]] = []
+    assignments = [_shift_task(task, offset) for offset in _formation_offsets(team_size, task)]
     role_holders: dict[str, int] = {}
     for role_index, role in enumerate(task.roles):
         role_holders[role] = role_index % team_size
@@ -125,25 +136,33 @@ def _partition_histories(
         source = _clone(sources[robot_index])
         allowed = {role for role, holder in role_holders.items() if holder == robot_index}
         if not allowed:
-            # Extra robots retain real but task-irrelevant experience.
+            # Extra robots retain a real, incomplete single-role history.
             allowed = {ROLE_ORDER[0]}
         source.delete_records(
             [record_id for record_id, record in source.records.items() if record.role not in allowed],
             reason="registered_complementary_partition",
             logical_time=60.0,
         )
-        path, diagnostics = plan_task("cnm", source, task)
+        # A partition cannot retain hidden logs for another robot's history.
+        source.events = {eid: e for eid, e in source.events.items() if e.record_id in source.records}
         histories.append(source)
         audit.append({
             "robot": source.owner_robot,
             "private_roles": "+".join(sorted({record.role for record in source.records.values()})),
-            "private_support": bool(path),
-            "private_reason": diagnostics.get("reason"),
         })
     pool = _pool(histories, "union_audit")
-    union_path, union_diagnostics = plan_task("cnm", pool, task)
-    if any(row["private_support"] for row in audit) or not union_path:
-        raise RuntimeError({"private": audit, "union": union_diagnostics})
+    env = _scene(task, team_size)
+    try:
+        def support(history):
+            probes = [plan_task("cnm", history, q, env) for q in assignments]
+            return all(bool(path) for path, _ in probes), [d["reason"] for _, d in probes]
+        union, union_reasons = support(pool)
+        for history, row in zip(histories, audit):
+            local, local_reasons = support(history)
+            row.update(private_support=local, private_reason=local_reasons,
+                       union_support=union, union_reason=union_reasons)
+    finally:
+        env.close()
     withheld_role = task.roles[1]
     withheld_holder = role_holders[withheld_role]
     withheld_source = histories[withheld_holder].owner_robot
@@ -208,24 +227,23 @@ def _prepare_condition(
         for recipient in histories:
             empty = CNMLibrary(recipient.owner_robot, recipient.immutable_hash, recipient.config)
             result = empty.merge_packet(packet)
+            if recipient.owner_robot == best.owner_robot:
+                replicated.append(empty)
+                continue
             bytes_sent += size
             transfer_rows.append({"sender": best.owner_robot, "recipient": recipient.owner_robot, "bytes": size, "condition": condition, **result})
             replicated.append(empty)
         return replicated, bytes_sent, transfer_rows
 
-    # The feedback-withholding control must be bit-for-bit matched to selective
-    # circulation up to the registered intervention.  Sharing one pool owner
-    # keeps packet payloads and byte counts identical; only the recipient
-    # execution event is withheld later.
-    pool_owner = (
-        "selective_circulation_pool"
-        if condition in {"selective_circulation", "feedback_withholding"}
-        else f"{condition}_pool"
-    )
-    pool = _pool(histories, pool_owner)
-    if condition == "source_withholding":
-        pool.withhold_source(withheld_source)
     if condition == "one_time_pooling":
+        pool = CNMLibrary("one_time_pooling_pool", histories[0].immutable_hash, histories[0].config)
+        for sender in histories:
+            upload = sender.packet(sender.records, event_ids=sender.events)
+            size = len(json.dumps(upload, sort_keys=True).encode("utf-8"))
+            result = pool.merge_packet(upload)
+            bytes_sent += size
+            transfer_rows.append(dict(sender=sender.owner_robot, recipient=pool.owner_robot,
+                                      bytes=size, condition=condition, **result))
         packet = pool.packet(pool.records, event_ids=pool.events)
         size = len(json.dumps(packet, sort_keys=True).encode("utf-8"))
         for recipient in histories:
@@ -246,56 +264,93 @@ def _prepare_condition(
                 transfer_rows.append({"sender": sender.owner_robot, "recipient": recipient.owner_robot, "bytes": size, "condition": condition, **result})
         return histories, bytes_sent, transfer_rows
 
-    # Selective circulation, feedback withholding, source withholding and the
-    # redundant-history control use the same request path.  Feedback
-    # withholding drops recipient outcomes; source withholding removes one
-    # registered origin; redundant histories lack complementary roles even in
-    # their union.
-    for recipient in histories:
+    env = _scene(task, len(histories))
+    try:
+        bytes_sent, transfer_rows = _request_records(env, histories, private, task, condition, withheld_source)
+        return histories, bytes_sent, transfer_rows
+    finally:
+        env.close()
+
+
+def _request_records(env, histories, private, task, condition, withheld_source):
+    bytes_sent, transfer_rows = 0, []
+    # Request independently from actual donors, using recipient-local
+    # placement and known adjacent interfaces. Never plan on the private union.
+    for recipient, offset in zip(histories, _formation_offsets(len(histories), task)):
+        query = _shift_task(task, offset)
+        if plan_task("cnm", recipient, query, env)[0]:
+            continue
+        planner = CNMPlanner(recipient)
         known = set(recipient.records)
-        missing = tuple(role for role in task.roles if role not in {r.role for r in recipient.records.values()})
-        # Plan once over a read-only candidate union, then transmit only the
-        # absent records on the selected connector-compatible chain. This is
-        # the task-requested connector semantics in the manuscript. Ranking
-        # records independently by role can return individually relevant yet
-        # mutually brittle variants after the first measured exit.
-        candidate = _clone(recipient)
-        candidate.merge_packet(pool.packet(pool.records, event_ids=pool.events))
-        chain, _ = plan_task("cnm", candidate, task)
-        selected_ids = [
-            placed.record.record_id
-            for placed in chain
-            if placed.record.record_id not in known and placed.record.record_id in pool.records
-        ]
-        if chain:
-            packet = pool.packet(dict.fromkeys(selected_ids))
-            size = len(json.dumps(packet, sort_keys=True).encode("utf-8"))
-            if size > 48_000:
-                raise RuntimeError("registered connector-compatible response exceeds byte budget")
-            selection_mode = "connector_compatible_chain"
-        else:
-            packet, size = pool.select_for_query(
-                missing,
-                task.context,
-                known,
-                logical_time=70.0,
-                byte_budget=48_000,
-                structural_keys={role: key for role, key in zip(task.roles, task.structural_keys)},
-            )
-            selection_mode = "role_query_no_supported_chain"
-        result = recipient.merge_packet(packet)
-        bytes_sent += size
-        transfer_rows.append({
-            "sender": pool.owner_robot,
-            "recipient": recipient.owner_robot,
-            "bytes": size,
-            "condition": condition,
-            "requested_roles": "+".join(missing),
-            "selection_mode": selection_mode,
-            "selected_chain_records": selected_ids,
-            **result,
-        })
-    return histories, bytes_sent, transfer_rows
+        remaining = 48_000
+        keys = dict(zip(query.roles, query.structural_keys))
+        missing = {r for r in query.roles if not planner.retrieve(r, keys[r], query.context, 50.)}
+        # If every role exists, the gap is a connection or end constraint.
+        requested = set(missing) or set(query.roles)
+        def fits(record):
+            idx = query.roles.index(record.role)
+            def place(item, j):
+                return planner.place(item, query.anchors[j], 1, placement_yaw=query.placement_yaws[j])
+            candidate = place(record, idx)
+            if np.any(env.center_clearance(candidate.waypoints) < env.config.drone_radius):
+                return False
+            if idx == 0 and planner.entry_distance(_initial_state(query)[0], candidate) > planner.config.entry_threshold:
+                return False
+            if idx == len(query.roles)-1:
+                from .algorithm.verification import residual
+                delta = residual(candidate.exit.mean, goal_state(query))
+                if (np.linalg.norm(delta[:3]) > 0.35 or np.linalg.norm(delta[3:6]) > 0.35
+                        or abs(delta[6]) > math.radians(12)):
+                    return False
+            for j in (idx-1, idx+1):
+                if not 0 <= j < len(query.roles):
+                    continue
+                neighbors = planner.retrieve(query.roles[j], query.structural_keys[j], query.context, 50.)
+                def distance(other):
+                    node = place(other, j)
+                    left, right = (node, candidate) if j < idx else (candidate, node)
+                    if not env.segment_free(left.exit.mean[:3], right.entry.mean[:3]):
+                        return math.inf
+                    return planner.connector_distance(left, right)
+                if neighbors and min(map(distance, neighbors)) > planner.config.connector_threshold:
+                    return False
+            return True
+        offers = []
+        for sender in private:
+            if sender.owner_robot == recipient.owner_robot:
+                continue
+            if condition == "source_withholding" and sender.owner_robot == withheld_source:
+                continue
+            for record in sender.records.values():
+                if record.role not in requested or (condition == "source_withholding" and record.origin_robot == withheld_source):
+                    continue
+                packet, size = sender.select_for_query(
+                    [record.role], query.context, known, 50., remaining, keys,
+                    known_events=set(recipient.events), recipient_stack=recipient.immutable_hash,
+                    recipient_config=recipient.config,
+                    placement_check=lambda r: r.record_id == record.record_id and fits(r),
+                )
+                if size:
+                    offers.append((-packet["selection_audit"][0]["score"], record.record_id,
+                                   sender.owner_robot, record, packet, size))
+        for _, rid, sender, record, packet, size in sorted(offers, key=lambda x: x[:3]):
+            if size > remaining or not fits(record):
+                continue
+            if missing and record.role not in missing:
+                continue
+            result = recipient.merge_packet(packet)
+            remaining -= size
+            bytes_sent += size
+            missing.discard(record.role)
+            chain, audit = plan_task("cnm", recipient, query, env)
+            transfer_rows.append(dict(sender=sender, recipient=recipient.owner_robot, bytes=size,
+                                      condition=condition, requested_roles="+".join(sorted(requested)),
+                                      selection_mode="recipient_request", record_id=rid, budget_remaining=remaining,
+                                      score=packet["selection_audit"][0]["score"], graph_after=audit["reason"],
+                                      **result))
+            if chain:
+                break
+    return bytes_sent, transfer_rows
 
 
 def _execute_team(
@@ -308,47 +363,24 @@ def _execute_team(
     episode_seed: int,
     output: Path,
 ) -> tuple[dict[str, Any], list[ReconfigurableTask]]:
-    # The registered offsets remain inside the narrowest task corridor. Peer
-    # separation is enforced by the same external safety layer in every
-    # communication condition.
     robot_tasks = [_shift_task(task, offset) for offset in _formation_offsets(team_size, task)]
-    cnm_paths = []
-    diagnostics = []
-    for library, robot_task in zip(histories, robot_tasks):
-        path, diagnostic = plan_task("cnm", library, robot_task)
-        cnm_paths.append(path)
-        diagnostics.append(diagnostic)
-    supported = [bool(path) for path in cnm_paths]
-    # The manuscript specifies a common memory-free local navigator whenever
-    # no complete supported chain exists.  We therefore retain the CNM support
-    # decision and still execute every registered team episode.
-    paths = [
-        path if path else [_direct_record(robot_task, library.immutable_hash, "collective_fallback")]
-        for path, robot_task, library in zip(cnm_paths, robot_tasks, histories)
-    ]
-    env = CNMSwarmEnv(
-        EnvConfig(
-            num_drones=team_size,
-            ray_count=model.config.ray_count,
-            neighbor_k=min(5, team_size - 1),
-            episode_seconds=70.0,
-            scenario="reconfigurable_industrial",
-            reconfigurable_task_id=task.task_id,
-            arena_length=32.0,
-            arena_width=40.0,
-        )
-    )
+    env = _scene(task, team_size, model.config.ray_count)
     try:
-        velocities = []
-        yaws = []
-        for robot_task in robot_tasks:
-            _, velocity, yaw = _initial_state(robot_task)
+        velocities, yaws, paths, diagnostics, supported = [], [], [], [], []
+        for library, item in zip(histories, robot_tasks):
+            _, velocity, yaw = _initial_state(item)
             velocities.append(velocity)
             yaws.append(yaw)
+            path, diagnostic = plan_task("cnm", library, item, env)
+            supported.append(bool(path))
+            paths.append(path or [_direct_record(item, library.immutable_hash, "collective_fallback")])
+            diagnostics.append(diagnostic)
         result = run_physical_rollout(
             env,
             EEFNavigator(model),
             paths,
+            libraries=histories, contexts=[item.context for item in robot_tasks],
+            session_id=f"team-{policy_seed}-{team_size}-{task.task_id}-{episode_seed}-{condition}",
             speed=0.78,
             max_steps=2000,
             waypoint_tolerance=0.42,
@@ -365,7 +397,7 @@ def _execute_team(
             start_velocities=np.stack(velocities),
             start_yaws=np.asarray(yaws),
             replan_callbacks=[
-                replan_callback(library, item) if is_supported else None
+                replan_callback(library, item, env) if is_supported else None
                 for library, item, is_supported in zip(histories, robot_tasks, supported)
             ],
             enforce_interface_terminal_state=True,
@@ -374,6 +406,7 @@ def _execute_team(
             ordered_checkpoints=[np.stack(item.checkpoints) for item in robot_tasks],
             checkpoint_tolerance=0.66,
             lane_spacing=0.0,
+            goal_states=[goal_state(item) for item in robot_tasks],
             stop_at_final_waypoint=False,
             external_peer_safety=True,
         )
@@ -394,129 +427,46 @@ def _return_execution_evidence(
     result: dict[str, Any],
     robot_tasks: list[ReconfigurableTask],
     logical_time: float,
+    *,
+    unrestricted: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    reliability_before: list[float] = []
-    reliability_after: list[float] = []
-    source_lookup = {library.owner_robot: library for library in histories}
-    duplicate_stable = True
-    skipped_without_measured_exit: list[dict[str, Any]] = []
-    for robot_index, (library, record_ids) in enumerate(zip(histories, result.get("selected_record_ids", []))):
-        robot_task = robot_tasks[robot_index]
-        for record_id in dict.fromkeys(record_ids):
-            record = library.records.get(record_id)
-            if record is None or record.origin_robot == library.owner_robot:
+    """Send only executions actually started, including interruptions and failed bridges."""
+    rows = []
+    agents = {library.owner_robot: library for library in histories}
+    stable, total = True, 0
+    for payload in result.get("execution_events", ()):
+        event = ExecutionEvent.from_dict(payload)
+        sender = agents[event.executor_robot]
+        if event.record_id not in sender.records:
+            continue
+        destinations = list(agents) if unrestricted else [event.origin_robot]
+        for destination in destinations:
+            if destination not in agents or destination == sender.owner_robot:
                 continue
-            before = library.reliability(record_id, robot_task.context, logical_time)
-            measured_exit = None
-            boundary_supported = None
-            for replan_event in result.get("replan_events", []):
-                if (
-                    replan_event.get("event_type") == "replan_query"
-                    and int(replan_event.get("drone", -1)) == robot_index
-                    and replan_event.get("completed_record_id") == record_id
-                ):
-                    measured_exit = np.asarray(replan_event["measured_exit"], dtype=np.float64)
-                    boundary_supported = bool(replan_event.get("supported"))
-                    break
-            selected = list(dict.fromkeys(record_ids))
-            is_final_record = bool(selected and selected[-1] == record_id)
-            if measured_exit is None:
-                # A successful final traversal supplies an observed terminal
-                # state. For an aborted chain, selected ids alone do not show
-                # that the final response was ever executed.
-                final_completed = bool(
-                    result.get("per_drone_success", [False] * len(histories))[robot_index]
-                )
-                if is_final_record and final_completed:
-                    measured_exit = np.concatenate((
-                        np.asarray(result["final_positions"][robot_index], dtype=np.float64),
-                        np.asarray(result["final_velocities"][robot_index], dtype=np.float64),
-                        (float(result["final_yaws"][robot_index]),),
-                    ))
-                else:
-                    skipped_without_measured_exit.append({
-                        "robot_index": robot_index,
-                        "record_id": record_id,
-                        "reason": "selected_record_has_no_measured_exit",
-                    })
-                    continue
-            event_success = (
-                bool(result.get("per_drone_success", [False] * len(histories))[robot_index])
-                if is_final_record
-                else bool(boundary_supported)
-            )
-            occurrence = robot_task.roles.index(record.role)
-            anchor = robot_task.anchors[occurrence]
-            placement_yaw = robot_task.placement_yaws[occurrence]
-            c, s = math.cos(placement_yaw), math.sin(placement_yaw)
-            inverse_rotation = np.asarray(((c, s, 0.0), (-s, c, 0.0), (0.0, 0.0, 1.0)))
-            canonical_exit = np.concatenate((
-                inverse_rotation @ (measured_exit[:3] - anchor),
-                inverse_rotation @ measured_exit[3:6],
-                ((measured_exit[6] - placement_yaw + math.pi) % (2.0 * math.pi) - math.pi,),
-            ))
-            residual = canonical_exit - record.exit.mean
-            residual[6] = (residual[6] + math.pi) % (2.0 * math.pi) - math.pi
-            prediction_error = float(np.sqrt(
-                np.sum(np.square(residual[:3] / 0.25))
-                + np.sum(np.square(residual[3:6] / 0.35))
-                + (residual[6] / math.radians(12.0)) ** 2
-            ))
-            event = ExecutionEvent.create(
-                record_id=record_id,
-                origin_robot=record.origin_robot,
-                executor_robot=library.owner_robot,
-                context=robot_task.context,
-                logical_time=logical_time,
-                success=event_success,
-                duration=float(result.get("completion_time", 0.0)) / max(len(record_ids), 1),
-                min_clearance=float(result.get("minimum_clearance") or 0.0),
-                prediction_error=prediction_error,
-                tracking_error=float(result.get("mean_acceleration", 0.0)) / 5.0,
-                # Recipient executions are ordinary physical attempts whose
-                # origin differs from the executor.  Keeping the canonical
-                # event type makes them enter the same fixed Beta evidence
-                # update as locally acquired attempts.
-                event_type="attempt",
-                reason="recipient_team_execution",
-                immutable_hash=library.immutable_hash,
-                parent_event_id=record.first_event_id,
-                entry_state=record.entry.mean,
-                command=record.command.terminal_velocity,
-                exit_state=canonical_exit,
-                namespace=f"formal-return:{library.owner_robot}:{record_id}:{logical_time}",
-            )
-            library.add_event(event)
-            source = source_lookup.get(record.origin_robot)
-            if source is not None:
-                source.add_event(event)
-            after = library.reliability(record_id, robot_task.context, logical_time)
-            digest = library.digest()
-            library.add_event(event)
-            duplicate_stable &= library.digest() == digest
-            reliability_before.append(before)
-            reliability_after.append(after)
-            rows.append({
-                "recipient": library.owner_robot,
-                "origin": record.origin_robot,
-                "record_id": record_id,
-                "event_id": event.event_id,
-                "success": event.success,
-                "prediction_error": event.prediction_error,
-                "measured_exit_canonical": list(event.exit_state),
-                "reliability_before": before,
-                "reliability_after": after,
-                "parent_event_id": event.parent_event_id,
-            })
-    audit = {
-        "returned_events": len(rows),
-        "skipped_without_measured_exit": skipped_without_measured_exit,
-        "duplicate_return_idempotent": duplicate_stable,
-        "mean_reliability_before": float(np.mean(reliability_before)) if reliability_before else None,
-        "mean_reliability_after": float(np.mean(reliability_after)) if reliability_after else None,
-    }
-    return rows, audit
+            receiver = agents[destination]
+            now = max(logical_time, event.logical_time)
+            def score():
+                if event.record_id in receiver.records:
+                    return receiver.reliability(event.record_id, event.context, now)
+                return None
+            before = score()
+            packet = sender.packet((), event_ids=(event.event_id,))
+            size = len(json.dumps(packet, sort_keys=True).encode("utf-8"))
+            total += size
+            received = receiver.merge_packet(packet)
+            if received["rejected"]:
+                raise RuntimeError(received)
+            after = score()
+            # A local idempotence assertion incurs no transmission.
+            digest = receiver.digest()
+            stable &= receiver.add_event(event) and receiver.digest() == digest
+            rows.append(dict(recipient=sender.owner_robot, origin=event.origin_robot,
+                             destination=destination, bytes=size, **event.to_dict(),
+                             reliability_before=before, reliability_after=after))
+    scored = [r for r in rows if r["reliability_before"] is not None]
+    return rows, dict(returned_events=len(rows), return_bytes=total, duplicate_return_idempotent=stable,
+                      mean_reliability_before=float(np.mean([r["reliability_before"] for r in scored])) if scored else None,
+                      mean_reliability_after=float(np.mean([r["reliability_after"] for r in scored])) if scored else None)
 
 
 def _feedback_pairing_audit(trials: list[dict[str, Any]]) -> dict[str, Any]:
@@ -532,7 +482,7 @@ def _feedback_pairing_audit(trials: list[dict[str, Any]]) -> dict[str, Any]:
         identity(row): row for row in trials if row["condition"] == "feedback_withholding"
     }
     paired_fields = (
-        "communication_bytes",
+        "initial_bytes",
         "success",
         "per_drone_success",
         "collision_events",
@@ -544,7 +494,7 @@ def _feedback_pairing_audit(trials: list[dict[str, Any]]) -> dict[str, Any]:
         "selected_record_ids",
     )
     mismatches = [
-        {"cell": list(cell), "fields": [field for field in paired_fields if left.get(field) != withheld[cell].get(field)]}
+        {"cell": list(cell), "fields": [field for field in paired_fields if left.get(field) != withheld.get(cell, {}).get(field)]}
         for cell, left in selective.items()
         if cell not in withheld
         or any(left.get(field) != withheld[cell].get(field) for field in paired_fields)
@@ -567,7 +517,7 @@ def _adverse_return_probe(
     policy_seed: int,
     episode_seed: int,
     output: Path,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Execute one transferred record under actuation loss and return its evidence.
 
     The recipient and source start from the same selectively shared snapshot as
@@ -578,11 +528,10 @@ def _adverse_return_probe(
     histories, byte_count, _ = _prepare_condition(
         private, task, "selective_circulation", withheld_source
     )
-    recipient = next(
-        library
-        for library in histories
-        if any(record.origin_robot != library.owner_robot for record in library.records.values())
-    )
+    recipient = next((library for library in histories
+                      if any(r.origin_robot != library.owner_robot for r in library.records.values())), None)
+    if recipient is None:
+        return None
     record = next(
         record
         for record in sorted(recipient.records.values(), key=lambda item: item.record_id)
@@ -628,7 +577,8 @@ def _adverse_return_probe(
             waypoint_tolerance=0.07,
             perturbation=RolloutPerturbation(action_scale=0.0, delay_steps=2, ray_dropout=0.30),
             seed=_stable_seed("adverse-return", policy_seed, team_size, episode_seed),
-            step_log=log_path,
+            step_log=log_path, libraries=[recipient], contexts=[context], logical_time=logical_time-5.,
+            session_id=f"adverse-{policy_seed}-{task.task_id}-{team_size}-{episode_seed}",
             start_positions=np.asarray((placed.entry.mean[:3],)),
             start_velocities=np.asarray((placed.entry.mean[3:6],)),
             start_yaws=np.asarray((placed.entry.mean[6],)),
@@ -636,48 +586,12 @@ def _adverse_return_probe(
         )
     finally:
         env.close()
-    measured_exit = np.concatenate((
-        np.asarray(result.final_positions[0], dtype=np.float64),
-        np.asarray(result.final_velocities[0], dtype=np.float64),
-        (float(result.final_yaws[0]),),
-    ))
-    yaw = task.placement_yaws[occurrence]
-    c, s = math.cos(yaw), math.sin(yaw)
-    inverse_rotation = np.asarray(((c, s, 0.0), (-s, c, 0.0), (0.0, 0.0, 1.0)))
-    canonical_exit = np.concatenate((
-        inverse_rotation @ (measured_exit[:3] - task.anchors[occurrence]),
-        inverse_rotation @ measured_exit[3:6],
-        ((measured_exit[6] - yaw + math.pi) % (2.0 * math.pi) - math.pi,),
-    ))
-    residual = canonical_exit - record.exit.mean
-    residual[6] = (residual[6] + math.pi) % (2.0 * math.pi) - math.pi
-    prediction_error = float(np.sqrt(
-        np.sum(np.square(residual[:3] / 0.25))
-        + np.sum(np.square(residual[3:6] / 0.35))
-        + (residual[6] / math.radians(12.0)) ** 2
-    ))
-    event = ExecutionEvent.create(
-        record_id=record.record_id,
-        origin_robot=record.origin_robot,
-        executor_robot=recipient.owner_robot,
-        context=context,
-        logical_time=logical_time,
-        success=bool(result.success),
-        duration=float(result.completion_time),
-        min_clearance=float(result.minimum_clearance),
-        prediction_error=prediction_error,
-        tracking_error=float(result.mean_acceleration) / 5.0,
-        event_type="attempt",
-        reason="recipient_adverse_execution_return",
-        immutable_hash=recipient.immutable_hash,
-        parent_event_id=record.first_event_id,
-        entry_state=record.entry.mean,
-        command=record.command.terminal_velocity,
-        exit_state=canonical_exit,
-        namespace=f"adverse-return:{policy_seed}:{team_size}:{episode_seed}:{record.record_id}",
-    )
-    recipient_added = recipient.add_event(event)
-    source_added = source.add_event(event)
+    event = ExecutionEvent.from_dict(result.execution_events[0])
+    prediction_error = event.prediction_error
+    recipient_added = event.event_id in recipient.events
+    packet = recipient.packet((), event_ids=[event.event_id])
+    byte_count += len(json.dumps(packet, sort_keys=True).encode("utf-8"))
+    source_added = bool(source.merge_packet(packet)["events"])
     source_digest = source.digest()
     source.add_event(event)
     return {
@@ -708,8 +622,9 @@ def _adverse_return_probe(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("runs/collective_cnm_v5"))
-    parser.add_argument("--eef-run", type=Path, default=Path("runs/eef_training_efficiency_v5"))
+    parser.add_argument("--output", type=Path, default=Path("runs/depth_collective"))
+    parser.add_argument("--acquisition-attempts", type=int, default=5)
+    parser.add_argument("--eef-run", type=Path, default=Path("runs/depth_s2"))
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--policy-limit", type=int)
@@ -742,11 +657,12 @@ def main() -> None:
     started = time.perf_counter()
     for policy_seed in policies:
         model, payload = load_eef_checkpoint(
-            _checkpoint(args.eef_run, policy_seed), device=args.device, allow_source_rebind=True
+            _checkpoint(args.eef_run, policy_seed), device=args.device, allow_source_rebind=False
         )
         manifest = build_frozen_stack_manifest(
             policy_sha256=payload["immutable_sha256"],
             policy_config=model.config,
+            calibration_version=getattr(model.config, "calibration_version", "legacy-unavailable"),
             planner_config=planner_config,
             compiler_config=compiler_config,
         )
@@ -754,16 +670,20 @@ def main() -> None:
         sources: list[CNMLibrary] = []
         for robot_index in range(max(team_sizes)):
             acquisition_seed = 5001 + 101 * robot_index
-            library, _, _ = acquire_library(
+            archive = args.output / "acquisition" / f"policy_{policy_seed}" / f"robot_{robot_index}"
+            library, acquired, compiled = acquire_library(
                 model,
                 manifest.frozen_stack_sha256,
                 policy_seed,
                 acquisition_seed,
-                args.output / "acquisition" / f"policy_{policy_seed}" / f"robot_{robot_index}",
-                attempts=3,
+                archive,
+                attempts=args.acquisition_attempts,
                 planner_config=planner_config,
                 compiler_config=compiler_config,
             )
+            _write_json(archive / "private_memory.json", library.to_dict())
+            _write_csv(archive / "acquisition_attempts.csv", acquired)
+            _write_csv(archive / "compiler_records.csv", compiled)
             sources.append(library)
         for task in tasks:
             for team_size in team_sizes:
@@ -776,7 +696,6 @@ def main() -> None:
                         "team_size": team_size,
                         "task_id": task.task_id,
                         "interface_shift_class": task.interface_shift_class,
-                        "union_support": True,
                         "withheld_source": withheld_source,
                         **item,
                     })
@@ -814,18 +733,20 @@ def main() -> None:
                             "mean_reliability_before": None,
                             "mean_reliability_after": None,
                         }
-                        if condition == "selective_circulation" and result.get("physical_attempted"):
+                        if condition in ("selective_circulation", "unrestricted_exchange") and result.get("physical_attempted"):
                             events, return_audit = _return_execution_evidence(
                                 histories,
                                 result,
                                 robot_tasks,
                                 logical_time=float(100 + episode_seed % 100),
+                                unrestricted=condition == "unrestricted_exchange",
                             )
                             returned_events.extend({
                                 "policy_seed": policy_seed,
                                 "task_id": task.task_id,
                                 "team_size": team_size,
                                 "episode_seed": episode_seed,
+                                "condition": condition,
                                 **event,
                             } for event in events)
                         trials.append({
@@ -835,14 +756,16 @@ def main() -> None:
                             "task_id": task.task_id,
                             "interface_shift_class": task.interface_shift_class,
                             "condition": condition,
-                            "communication_bytes": byte_count,
-                            "communication_kib": byte_count / 1024.0,
+                            "initial_bytes": byte_count,
+                            "return_bytes": return_audit.get("return_bytes", 0),
+                            "communication_bytes": byte_count + return_audit.get("return_bytes", 0),
+                            "communication_kib": (byte_count + return_audit.get("return_bytes", 0)) / 1024.0,
                             "frozen_stack_sha256": manifest.frozen_stack_sha256,
                             "policy_weights_updated": False,
                             **return_audit,
                             **result,
                         })
-                    adverse_return_probes.append(_adverse_return_probe(
+                    probe = _adverse_return_probe(
                         model,
                         private,
                         task,
@@ -851,13 +774,15 @@ def main() -> None:
                         policy_seed,
                         episode_seed,
                         args.output,
-                    ))
+                    )
+                    if probe is not None:
+                        adverse_return_probes.append(probe)
 
-    _write_csv(args.output / "source_data" / "collective_trials.csv", trials)
-    _write_csv(args.output / "source_data" / "transfer_audit.csv", transfers)
-    _write_csv(args.output / "source_data" / "complementarity_audit.csv", complementarity)
-    _write_csv(args.output / "source_data" / "execution_return_events.csv", returned_events)
-    _write_csv(args.output / "source_data" / "adverse_return_probes.csv", adverse_return_probes)
+    _write_csv(args.output / "trials" / "collective_trials.csv", trials)
+    _write_csv(args.output / "trials" / "transfer_audit.csv", transfers)
+    _write_csv(args.output / "trials" / "complementarity_audit.csv", complementarity)
+    _write_csv(args.output / "trials" / "execution_return_events.csv", returned_events)
+    _write_csv(args.output / "trials" / "adverse_return_probes.csv", adverse_return_probes)
     summary = {
         "schema_version": 1,
         "status": "smoke_measured_simulation" if args.smoke else "measured_simulation",
@@ -903,7 +828,7 @@ def main() -> None:
             for row in rows
             for value in row.get("per_drone_success", [])
         ]
-        return_subset = returned_events if condition == "selective_circulation" else []
+        return_subset = [row for row in returned_events if row["condition"] == condition and row["reliability_before"] is not None]
         summary["conditions"][condition] = {
             "episodes": len(rows),
             "whole_team_successes": sum(bool(row.get("success")) for row in rows),
@@ -919,6 +844,12 @@ def main() -> None:
                 int(row.get("supported_members", 0)) / max(int(row["team_size"]), 1)
                 for row in rows
             ])),
+            "by_team_size": {
+                str(size): {"episodes": sum(row["team_size"] == size for row in rows),
+                            "successes": sum(row["team_size"] == size and row["success"] for row in rows)}
+                for size in team_sizes
+            },
+            "mean_communication_kib": total_bytes / (1024 * len(rows)),
             "mean_communication_bytes": float(np.mean([row["communication_bytes"] for row in rows])),
             "admitted_records": admitted_records,
             "admitted_records_per_kib": (

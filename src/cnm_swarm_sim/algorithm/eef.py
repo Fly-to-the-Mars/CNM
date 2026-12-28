@@ -97,7 +97,7 @@ class EEFConfig:
 
 
 def eef_config_for_variant(variant: str, base: EEFConfig | None = None, **overrides: Any) -> EEFConfig:
-    """Return one preregistered EEF intervention with matched architecture.
+    """Configure an EEF intervention with matched architecture.
 
     ``legacy_student`` receives only imitation targets generated with nominal
     dynamics. ``nominal_dynamics`` adds differentiable nominal rollouts. The
@@ -778,7 +778,10 @@ def model_sha256(model: nn.Module, config: EEFConfig) -> str:
         for name in (
             "eef.py",
             "experience.py",
-            "individual_protocol.py",
+            "verification.py",
+            "depth_eef.py",
+            "attempts.py",
+            "reconfigurable_protocol.py",
             "memory.py",
             "protocol.py",
             "rollout.py",
@@ -799,11 +802,19 @@ def load_eef_checkpoint(
     device: str = "cpu",
     allow_source_rebind: bool = False,
 ) -> tuple[EEFPolicy, dict[str, Any]]:
-    payload = torch.load(Path(path), map_location=device, weights_only=False)
-    config = EEFConfig(**payload["config"])
-    model = EEFPolicy(config).to(device)
+    payload = torch.load(Path(path), map_location=device, weights_only=True)
+    if payload["config"].get("architecture") == "depth_s2":
+        from .depth_eef import DepthConfig, DepthPolicy
+        config = DepthConfig(**payload["config"])
+        model = DepthPolicy(config).to(device)
+        allow_source_rebind = False
+    else:
+        config = EEFConfig(**payload["config"])
+        model = EEFPolicy(config).to(device)
     model.load_state_dict(payload["model"])
-    model.eval()
+    if hasattr(model, "calibration_samples") and not model.calibration_samples.item():
+        raise ValueError("uncalibrated depth checkpoint")
+    model.requires_grad_(False).eval()
     observed = model_sha256(model, config)
     if observed != payload["immutable_sha256"] and not allow_source_rebind:
         raise ValueError("EEF checkpoint immutable hash mismatch")
@@ -827,6 +838,9 @@ class EEFNavigator:
 
     def reset(self, num_drones: int) -> None:
         self.hidden = torch.zeros((num_drones, self.model.config.hidden_dim), device=self.device)
+        self.transient = None
+        self.maneuver_commands = None
+        self.last_exit_covariance = None
 
     @staticmethod
     def _world_to_body(vector: np.ndarray, yaw: np.ndarray) -> np.ndarray:
@@ -835,6 +849,41 @@ class EEFNavigator:
         result[:, 0] = c * vector[:, 0] + s * vector[:, 1]
         result[:, 1] = -s * vector[:, 0] + c * vector[:, 1]
         return result
+
+    @torch.no_grad()
+    def _depth_action(self, observation, positions, targets, speeds, terminal, headings):
+        cfg = self.model.config
+        count = len(positions)
+        yaw = observation["self"][:, 5].astype(float)
+        velocity = self._world_to_body(observation["self"][:, :3], -yaw)
+        delta = targets - positions
+        direction = delta / np.maximum(np.linalg.norm(delta, axis=1, keepdims=True), 1e-8)
+        desired = direction * np.broadcast_to(speeds, (count,))[:, None]
+        desired_yaw = np.arctan2(direction[:, 1], direction[:, 0])
+        if terminal is not None:
+            available = np.isfinite(terminal).all(1)
+            v = np.nan_to_num(terminal)
+            axis = v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-8)
+            correction = delta - (axis * delta).sum(1, keepdims=True)*axis
+            desired[available] = (v + cfg.interface_position_gain * correction)[available]
+        if headings is not None:
+            desired_yaw = np.where(np.isfinite(headings), headings, desired_yaw)
+        state = np.column_stack((velocity, desired, observation["self"][:, 3:6],
+                                 np.full(count, cfg.safety_distance)))
+        tensor = lambda x: torch.as_tensor(x, device=self.device, dtype=torch.float32)
+        out = self.model(tensor(observation["depth"]), tensor(state), tensor(self.maneuver_commands),
+                         self.transient)
+        self.transient = out.state
+        self.last_exit_mean = out.mean.cpu().numpy().astype(float)
+        self.last_exit_mean[:, :3] += positions
+        self.last_exit_std = out.std.cpu().numpy()
+        self.last_exit_covariance = torch.diag_embed(out.std.square()).cpu().numpy()
+        # Invert the existing velocity servo once to transmit acceleration.
+        acceleration = _row_clip(out.control[:, :, 0], cfg.max_accel).cpu().numpy()
+        velocity_command = velocity + acceleration / cfg.velocity_kp
+        yaw_rate = np.clip(cfg.interface_yaw_gain * ((desired_yaw-yaw+np.pi) % (2*np.pi)-np.pi),
+                           -cfg.max_yaw_rate, cfg.max_yaw_rate)
+        return np.column_stack((velocity_command, yaw_rate)).astype(np.float32)
 
     def act(
         self,
@@ -851,6 +900,9 @@ class EEFNavigator:
         count = positions.shape[0]
         if self.hidden is None or self.hidden.shape[0] != count:
             self.reset(count)
+        if hasattr(self.model, "calibration_samples"):
+            return self._depth_action(observation, positions, local_targets, desired_speeds,
+                                      desired_terminal_velocities, desired_terminal_yaws)
         yaw = observation["self"][:, 5].astype(np.float64)
         local_goal = self._world_to_body(local_targets - positions, yaw)
         rays = observation["rays"]

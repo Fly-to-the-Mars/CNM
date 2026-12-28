@@ -10,7 +10,9 @@ import math
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
+
+from .verification import covariance_floor, residual, validated_indices
 
 import numpy as np
 
@@ -123,14 +125,24 @@ class InterfaceSummary:
         self.support_radius = _array(self.support_radius, ndim=1)
         if self.mean.shape != (7,) or self.covariance.shape != (7, 7) or self.support_radius.shape != (7,):
             raise ValueError("interface state must contain position(3), velocity(3), and yaw")
-        if self.support_samples is None:
+        if self.support_samples is None or len(self.support_samples) == 0:
             self.support_samples = np.empty((0, 7), dtype=np.float64)
         else:
             self.support_samples = _array(self.support_samples, ndim=2)
             if self.support_samples.shape[1] != 7:
                 raise ValueError("finite interface support samples must be N by 7")
+        if (not all(np.isfinite(v).all() for v in (self.mean, self.covariance, self.support_radius, self.support_samples))
+                or (self.support_radius < 0).any() or not np.allclose(self.covariance, self.covariance.T)
+                or np.linalg.eigvalsh(self.covariance).min() < -1e-10):
+            raise ValueError("invalid finite interface or covariance")
         if self.sample_count < len(self.support_samples):
             raise ValueError("sample_count cannot be smaller than the retained finite support")
+
+    def contains(self, state: np.ndarray) -> bool:
+        """S3 uses the union of measured neighborhoods, including across the yaw seam."""
+        return bool(np.any(np.all(
+            np.abs(residual(self.support_samples, state)) <= self.support_radius, axis=1
+        )))
 
     def to_dict(self) -> dict[str, Any]:
         return _jsonable(asdict(self))
@@ -196,6 +208,8 @@ class ExperienceRecord:
     def __post_init__(self) -> None:
         self.structural_key = _array(self.structural_key, ndim=1)
         self.evidence_event_ids = set(self.evidence_event_ids)
+        if len(self.entry.support_samples) != len(self.exit.support_samples):
+            raise ValueError("entry and exit samples must be paired")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -252,7 +266,7 @@ class ExecutionEvent:
     success: bool
     duration: float
     min_clearance: float
-    prediction_error: float
+    prediction_error: float | None
     tracking_error: float
     event_type: str = "attempt"
     reason: str = "completed"
@@ -261,6 +275,25 @@ class ExecutionEvent:
     entry_state: tuple[float, ...] = ()
     command: tuple[float, ...] = ()
     exit_state: tuple[float, ...] = ()
+    verified: bool = False
+    session_id: str = ""
+    attempt_id: str = ""
+    reset_id: str = ""
+    forecast: tuple[float, ...] = ()
+    forecast_covariance: tuple[float, ...] = ()
+    command_admissible: bool = False
+    verification_reason: str = ""
+    previous_record_id: str = ""
+    parent_record_ids: tuple[str, ...] = ()
+    setting: str = "simulation"
+
+    def __post_init__(self):
+        for name in ("entry_state", "exit_state", "command", "forecast",
+                     "forecast_covariance", "parent_record_ids"):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
+        if self.verified and not (len(self.entry_state) == len(self.exit_state) == 7 and self.success and self.command_admissible
+                                  and len(self.forecast) == 7 and len(self.forecast_covariance) == 49):
+            raise ValueError("verified events require a completed attempt and a prospective forecast")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -281,7 +314,7 @@ class ExecutionEvent:
         success: bool,
         duration: float,
         min_clearance: float,
-        prediction_error: float,
+        prediction_error: float | None,
         tracking_error: float,
         event_type: str = "attempt",
         reason: str = "completed",
@@ -290,6 +323,17 @@ class ExecutionEvent:
         entry_state: Iterable[float] = (),
         command: Iterable[float] = (),
         exit_state: Iterable[float] = (),
+        verified: bool = False,
+        session_id: str = "",
+        attempt_id: str = "",
+        reset_id: str = "",
+        forecast: tuple[float, ...] = (),
+        forecast_covariance: tuple[float, ...] = (),
+        command_admissible: bool = False,
+        verification_reason: str = "",
+        previous_record_id: str = "",
+        parent_record_ids: tuple[str, ...] = (),
+        setting: str = "simulation",
         namespace: str = "cnm-event-v1",
     ) -> "ExecutionEvent":
         payload = {
@@ -301,7 +345,7 @@ class ExecutionEvent:
             "success": bool(success),
             "duration": round(float(duration), 9),
             "min_clearance": round(float(min_clearance), 9),
-            "prediction_error": round(float(prediction_error), 9),
+            "prediction_error": None if prediction_error is None else round(float(prediction_error), 9),
             "tracking_error": round(float(tracking_error), 9),
             "event_type": event_type,
             "reason": reason,
@@ -311,7 +355,18 @@ class ExecutionEvent:
             "command": tuple(round(float(value), 9) for value in command),
             "exit_state": tuple(round(float(value), 9) for value in exit_state),
         }
-        event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, namespace + json.dumps(payload, sort_keys=True)))
+        # Identity is independent of the reported outcome. A conflicting
+        # retransmission must be quarantined, not counted as another trial.
+        identity = namespace + json.dumps(payload, sort_keys=True)
+        if attempt_id and session_id:
+            identity = json.dumps([setting, executor_robot, session_id, attempt_id])
+        event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+        payload.update(
+            verified=bool(verified), session_id=session_id, attempt_id=attempt_id, reset_id=reset_id,
+            forecast=tuple(map(float, forecast)), forecast_covariance=tuple(map(float, forecast_covariance)),
+            command_admissible=bool(command_admissible), verification_reason=verification_reason,
+            previous_record_id=previous_record_id, parent_record_ids=tuple(parent_record_ids), setting=setting,
+        )
         return cls(event_id=event_id, **payload)
 
     @classmethod
@@ -338,7 +393,7 @@ class PlacedRecord:
 class PlannerConfig:
     entry_threshold: float = 14.1
     connector_threshold: float = 14.1
-    covariance_floor: float = 0.025
+    covariance_floor: float = 0.025  # normalization scale for uncertainty cost only
     retrieval_limit: int = 32
     graph_node_budget: int = 160
     max_depth: int = 6
@@ -348,15 +403,20 @@ class PlannerConfig:
     traffic_context_decay: float = 45.0
     static_context_decay: float = 600.0
     context_backoff: float = 0.20
-    memory_budget_records: int = 128
+    memory_budget_records: int = 512
+    memory_budget_bytes: int = 24_000_000
+    validation_resets: int = 3
+    provisional_transition_score: float = 0.5
+    hardware_class: str = "homogeneous-pybullet"
+    setting: str = "simulation"
     reliability_quantile: float = 0.10
-    minimum_chain_reliability: float = 1.0e-3
+    minimum_chain_reliability: float = 0.0
     structural_distance_threshold: float = 0.35
     duration_scale: float = 3.0
     age_scale: float = 600.0
     reliability_weight: float = 1.2
     uncertainty_weight: float = 0.08
-    age_weight: float = 0.15
+    age_weight: float = 0.0
     congestion_weight: float = 0.8
     connector_weight: float = 0.12
     bridge_weight: float = 0.08
@@ -398,16 +458,24 @@ class CNMLibrary:
         self.operator_audit: list[dict[str, Any]] = []
 
     def add_record(self, record: ExperienceRecord) -> bool:
-        if record.immutable_hash != self.immutable_hash:
+        if record.immutable_hash != self.immutable_hash or record.hardware_class != self.config.hardware_class:
             return False
         previous = self.records.get(record.record_id)
         if previous is not None:
-            return json.dumps(previous.to_dict(), sort_keys=True) == json.dumps(record.to_dict(), sort_keys=True)
+            left, right = previous.to_dict(), record.to_dict()
+            for item in (left, right):
+                item.pop("evidence_event_ids")
+            return left == right
         self.records[record.record_id] = copy.deepcopy(record)
+        self.records[record.record_id].evidence_event_ids.update(
+            e.event_id for e in self.events.values() if e.record_id == record.record_id
+        )
         self._enforce_budget()
         return record.record_id in self.records
 
     def add_event(self, event: ExecutionEvent) -> bool:
+        if event.setting != self.config.setting or (event.verified and event.immutable_hash != self.immutable_hash):
+            return False
         if event.immutable_hash and event.immutable_hash != self.immutable_hash:
             self.quarantined_conflicts.setdefault(event.event_id, []).append(
                 {"reason": "immutable_hash_mismatch", **event.to_dict()}
@@ -423,7 +491,52 @@ class CNMLibrary:
         record = self.records.get(event.record_id)
         if record is not None:
             record.evidence_event_ids.add(event.event_id)
+            self._enforce_budget()
         return True
+
+    def local_pairs(self, record: ExperienceRecord) -> list[ExecutionEvent]:
+        """Derive recipient validation from its own ledger, independently of message order."""
+        samples = [self.events[eid] for eid in sorted(record.evidence_event_ids)
+                   if eid in self.events and self.events[eid].verified
+                   and self.events[eid].record_id == record.record_id
+                   and self.events[eid].event_type == "attempt"
+                   and self.events[eid].executor_robot == self.owner_robot
+                   and self.events[eid].reset_id and len(self.events[eid].entry_state) == 7
+                   and len(self.events[eid].exit_state) == 7]
+        if len(samples) < self.config.validation_resets:
+            return []
+        indices = validated_indices(
+            np.asarray([e.entry_state for e in samples]), np.asarray([e.exit_state for e in samples]),
+            [e.reset_id for e in samples], self.config.validation_resets, record.entry.support_radius,
+        )
+        return [samples[i] for i in indices]
+
+    def validation_status(self, record_id: str) -> str:
+        return "locally_validated" if self.local_pairs(self.records[record_id]) else "provisional"
+
+    def effective_record(self, record: ExperienceRecord) -> ExperienceRecord:
+        # Immutable source summaries travel on the wire. Local additions are
+        # reconstructed from the snapshot ledger and are never exported as source support.
+        pairs = [e for e in self.local_pairs(record) if e.parent_event_id]
+        if not pairs:
+            return record
+        from .experience import CompilerConfig, _robust_interface
+        placed = copy.deepcopy(record)
+        cfg = CompilerConfig()
+        for name, attr in (("entry", "entry_state"), ("exit", "exit_state")):
+            base = getattr(record, name)
+            values = np.vstack((base.support_samples, [getattr(e, attr) for e in pairs]))
+            setattr(placed, name, _robust_interface(values, np.asarray(cfg.entry_floor),
+                                                   base.support_radius, cfg))
+        return placed
+
+    def transition_score(self, source: str, target: str, context: str, logical_time: float) -> float:
+        events = [e for e in self.events.values() if e.previous_record_id == source
+                  and e.record_id == target and e.event_type == "transition"]
+        alpha, beta = self._posterior(events, context, logical_time)
+        if alpha + beta == self.config.prior_success + self.config.prior_failure:
+            return self.config.provisional_transition_score
+        return beta_quantile(self.config.reliability_quantile, alpha, beta)
 
     def _context_weight(self, observed: str, requested: str) -> float:
         if observed == requested:
@@ -456,30 +569,19 @@ class CNMLibrary:
 
     def posterior_parameters(self, record_id: str, context: str, logical_time: float) -> tuple[float, float]:
         record = self.records[record_id]
-        alpha = self.config.prior_success
-        beta = self.config.prior_failure
-        source_counts: dict[str, int] = {}
-        ordered_events = sorted(
-            (self.events[event_id] for event_id in record.evidence_event_ids if event_id in self.events),
-            key=lambda event: (event.logical_time, event.event_id),
-        )
-        for event in ordered_events:
-            if event.event_type != "attempt":
+        events = (self.events[eid] for eid in record.evidence_event_ids
+                  if eid in self.events and self.events[eid].event_type == "attempt")
+        return self._posterior(events, context, logical_time)
+
+    def _posterior(self, events, context, logical_time):
+        alpha, beta = self.config.prior_success, self.config.prior_failure
+        for event in sorted(events, key=lambda e: (e.logical_time, e.event_id)):
+            if event.logical_time > logical_time:
                 continue
-            context_weight = self._context_weight(event.context, context)
-            if context_weight <= 0.0:
-                continue
-            age = max(0.0, logical_time - event.logical_time)
-            decay = math.exp(-age / self._decay_constant(event.context, context))
-            previous_from_source = source_counts.get(event.executor_robot, 0)
-            source_discount = 1.0 / math.sqrt(previous_from_source + 1.0)
-            source_counts[event.executor_robot] = previous_from_source + 1
-            # Prediction residual is part of the outcome being evaluated, not
-            # a reason to discard an execution.  In particular, a large miss
-            # must remain strong negative evidence.  Weighting is therefore
-            # limited to the registered context, age and independent-source
-            # terms described by the evidence model.
-            weight = context_weight * decay * source_discount
+            age = logical_time - event.logical_time
+            weight = self._context_weight(event.context, context) * math.exp(
+                -age / self._decay_constant(event.context, context)
+            )
             alpha += weight * float(event.success)
             beta += weight * float(not event.success)
         return alpha, beta
@@ -498,9 +600,9 @@ class CNMLibrary:
         record = self.records[record_id]
         weighted = 0.0
         mass = 0.0
-        for event_id in record.evidence_event_ids:
+        for event_id in sorted(record.evidence_event_ids):
             event = self.events.get(event_id)
-            if event is None or event.event_type != "attempt":
+            if event is None or event.event_type != "attempt" or event.logical_time > logical_time:
                 continue
             context_weight = self._context_weight(event.context, context)
             if context_weight <= 0.0:
@@ -541,7 +643,7 @@ class CNMLibrary:
         return payload
 
     def merge_packet(self, packet: dict[str, Any]) -> dict[str, Any]:
-        """Merge a signed experience packet and retain a recipient-side trace."""
+        """Merge a checksummed experience packet and retain a recipient-side trace."""
 
         audit: dict[str, Any] = {
             "operator": "transfer_receive",
@@ -638,13 +740,44 @@ class CNMLibrary:
         logical_time: float,
         byte_budget: int,
         structural_keys: dict[str, np.ndarray] | None = None,
+        *,
+        known_events: set[str] | None = None,
+        recipient_stack: str | None = None,
+        recipient_config: PlannerConfig | None = None,
+        placement_check: Callable[[ExperienceRecord], bool] | None = None,
     ) -> tuple[dict[str, Any], int]:
         role_set = set(roles)
-        candidates = [
-            record
-            for record in self.records.values()
-            if record.role in role_set and record.record_id not in digest
-        ]
+        config = recipient_config or self.config
+        candidates = []
+        if recipient_stack is not None and recipient_stack != self.immutable_hash:
+            return self.packet(()), 0
+        for record in self.records.values():
+            if record.created_time > logical_time or record.role not in role_set or record.hardware_class != config.hardware_class:
+                continue
+            if record.record_id in digest and (
+                known_events is None or not ((record.evidence_event_ids & self.events.keys()) - known_events)
+            ):
+                continue
+            if not (record.command.mode in config.allowed_modes
+                    and self.config.setting == config.setting
+                    and 0 < record.command.horizon <= config.maximum_horizon
+                    and np.linalg.norm(record.command.terminal_velocity) <= config.maximum_terminal_speed
+                    and np.isfinite(record.command.waypoints).all() and np.isfinite(record.command.terminal_yaw)
+                    and self._context_weight(record.context, context) > 0):
+                continue
+            key = None if structural_keys is None else structural_keys.get(record.role)
+            if key is not None and (record.structural_key.shape != np.shape(key)
+                                    or np.linalg.norm(record.structural_key-key) > config.structural_distance_threshold):
+                continue
+            if placement_check is not None and not placement_check(record):
+                continue
+            candidates.append(record)
+
+        def offer(ids):
+            new = [r for r in ids if r not in digest]
+            events = set().union(*(self.records[r].evidence_event_ids for r in ids))
+            return self.packet(new, event_ids=events - (known_events or set()))
+
         def share_components(record: ExperienceRecord) -> dict[str, float]:
             target_key = None if structural_keys is None else structural_keys.get(record.role)
             if target_key is None:
@@ -659,9 +792,12 @@ class CNMLibrary:
                 if event_id in self.events
             }
             diversity = 1.0 + math.log1p(len(sources))
-            age = max(0.0, logical_time - record.created_time)
-            age_factor = 1.0 + age / max(self.config.age_scale, 1.0e-9)
-            record_packet = self.packet((record.record_id,))
+            latest = max((self.events[e].logical_time for e in record.evidence_event_ids
+                          if e in self.events and self.events[e].logical_time <= logical_time),
+                         default=record.created_time)
+            age = max(0.0, logical_time - latest)
+            age_factor = 1.0 + age / self._decay_constant(record.context, context)
+            record_packet = offer([record.record_id])
             byte_cost = float(len(json.dumps(record_packet, sort_keys=True).encode("utf-8")))
             score = relevance * reliability * diversity / max(byte_cost * age_factor, 1.0)
             return {
@@ -680,7 +816,7 @@ class CNMLibrary:
         packet = self.packet(selected)
         selection_audit: list[dict[str, Any]] = []
         for record in candidates:
-            trial = self.packet(selected + [record.record_id])
+            trial = offer(selected + [record.record_id])
             proposed_audit = selection_audit + [
                 {"record_id": record.record_id, **component_cache[record.record_id]}
             ]
@@ -699,7 +835,7 @@ class CNMLibrary:
         packet["payload_sha256"] = hashlib.sha256(
             json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
-        return packet, len(json.dumps(packet, sort_keys=True).encode("utf-8"))
+        return packet, len(json.dumps(packet, sort_keys=True).encode("utf-8")) if selected else 0
 
     @staticmethod
     def _merge_interfaces(interfaces: list[InterfaceSummary]) -> InterfaceSummary:
@@ -719,7 +855,7 @@ class CNMLibrary:
         for weight, item, item_mean in zip(weights, interfaces, unwrapped):
             delta = item_mean - mean
             covariance += weight * (item.covariance + np.outer(delta, delta))
-            support = np.maximum(support, np.abs(delta) + item.support_radius)
+            support = np.maximum(support, item.support_radius)
             if len(item.support_samples):
                 retained = item.support_samples.copy()
                 retained[:, 6] = yaw + (retained[:, 6] - yaw + math.pi) % (2.0 * math.pi) - math.pi
@@ -934,15 +1070,18 @@ class CNMLibrary:
         payload = {
             "records": [self.records[key].to_dict() for key in sorted(self.records)],
             "events": [self.events[key].to_dict() for key in sorted(self.events)],
+            "owner_robot": self.owner_robot,
+            "immutable_hash": self.immutable_hash,
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "owner_robot": self.owner_robot,
             "immutable_hash": self.immutable_hash,
             "planner_config": asdict(self.config),
+            "validation": {key: self.validation_status(key) for key in sorted(self.records)},
             "records": [self.records[key].to_dict() for key in sorted(self.records)],
             "events": [self.events[key].to_dict() for key in sorted(self.events)],
             "quarantined_conflicts": self.quarantined_conflicts,
@@ -959,24 +1098,25 @@ class CNMLibrary:
             library.add_event(ExecutionEvent.from_dict(event))
         library.quarantined_conflicts = payload.get("quarantined_conflicts", {})
         library.operator_audit = copy.deepcopy(payload.get("operator_audit", []))
+        if payload.get("schema_version", 0) >= 3 and "digest" in payload and library.digest() != payload["digest"]:
+            raise ValueError("memory snapshot digest mismatch")
         return library
 
+    def active_bytes(self) -> int:
+        records = [self.records[k].to_dict() for k in sorted(self.records)]
+        return len(json.dumps(records, sort_keys=True, separators=(",", ":")).encode("utf-8")) if records else 0
+
     def _enforce_budget(self) -> None:
-        while len(self.records) > self.config.memory_budget_records:
-            scores = []
-            role_counts: dict[str, int] = {}
-            for record in self.records.values():
-                role_counts[record.role] = role_counts.get(record.role, 0) + 1
-            for record in self.records.values():
-                if role_counts[record.role] <= 1:
-                    continue
-                compactness = float(np.linalg.slogdet(record.exit.covariance + np.eye(7) * 1.0e-8)[1])
-                source_diversity = float(record.origin_robot != self.owner_robot)
-                score = 0.4 * len(record.evidence_event_ids) - 0.05 * compactness + 0.2 * source_diversity
-                scores.append((score, record.created_time, record.record_id))
-            if not scores:
-                break
-            _, _, record_id = min(scores)
+        while self.records and (len(self.records) > self.config.memory_budget_records
+                                or self.active_bytes() > self.config.memory_budget_bytes):
+            def coverage(record):
+                return (record.role, record.command.mode, tuple(record.structural_key))
+            from collections import Counter
+            counts = Counter(coverage(record) for record in self.records.values())
+            def priority(record):
+                return (counts[coverage(record)] == 1, len(record.evidence_event_ids),
+                        record.created_time, record.record_id)
+            record_id = min(self.records.values(), key=priority).record_id
             evicted = self.records.pop(record_id)
             self.operator_audit.append(
                 {
@@ -1054,6 +1194,7 @@ class CNMPlanner:
         bridge_observed_free: bool = True,
         placement_yaw: float | None = None,
     ) -> PlacedRecord:
+        record = self.library.effective_record(record)
         anchor = _array(anchor, ndim=1)
         if registration_residual > self.config.maximum_registration_residual:
             raise ValueError("record placement exceeds the registered residual gate")
@@ -1066,21 +1207,33 @@ class CNMPlanner:
                 placement_full = np.zeros((7, 7), dtype=np.float64)
                 placement_full[:3, :3] = placement
                 placement = placement_full
-            if placement.shape != (7, 7):
-                raise ValueError("placement covariance must be 3 by 3 or 7 by 7")
+            if placement.shape not in ((7, 7), (4, 4)):
+                raise ValueError("use translation, translation/yaw or propagated state covariance")
+            if (not np.isfinite(placement).all() or not np.allclose(placement, placement.T)
+                    or np.linalg.eigvalsh(placement).min() < -1e-10):
+                raise ValueError("invalid placement covariance")
             placement_std = math.sqrt(max(0.0, float(np.linalg.eigvalsh(placement[:3, :3]).max())))
             if placement_std > self.config.maximum_placement_std:
                 raise ValueError("record placement exceeds the registered uncertainty gate")
+        def registration_noise(state):
+            if placement.shape == (7, 7):
+                return placement
+            rotated = self._transform_state(state, np.zeros(3), direction, placement_yaw)
+            jac = np.zeros((7, 4))
+            jac[:3, :3] = np.eye(3)
+            jac[:, 3] = (-rotated[1], rotated[0], 0., -rotated[4], rotated[3], 0., 1.)
+            return jac @ placement @ jac.T
+
         entry = InterfaceSummary(
             self._transform_state(record.entry.mean, anchor, direction, placement_yaw),
-            self._transform_covariance(record.entry.covariance, direction, placement_yaw) + placement,
+            self._transform_covariance(record.entry.covariance, direction, placement_yaw) + registration_noise(record.entry.mean),
             record.entry.support_radius.copy(),
             record.entry.sample_count,
             self._transform_support(record.entry.support_samples, anchor, direction, placement_yaw),
         )
         exit_interface = InterfaceSummary(
             self._transform_state(record.exit.mean, anchor, direction, placement_yaw),
-            self._transform_covariance(record.exit.covariance, direction, placement_yaw) + placement,
+            self._transform_covariance(record.exit.covariance, direction, placement_yaw) + registration_noise(record.exit.mean),
             record.exit.support_radius.copy(),
             record.exit.sample_count,
             self._transform_support(record.exit.support_samples, anchor, direction, placement_yaw),
@@ -1107,18 +1260,18 @@ class CNMPlanner:
         state = _array(state, ndim=1)
         delta = state - placed.entry.mean
         delta[6] = (delta[6] + math.pi) % (2.0 * math.pi) - math.pi
-        covariance = placed.entry.covariance + np.eye(7) * self.config.covariance_floor
+        covariance = placed.entry.covariance + covariance_floor()
         distance = float(delta @ np.linalg.solve(covariance, delta))
-        support_ok = bool(np.all(np.abs(delta) <= placed.entry.support_radius))
+        support_ok = placed.entry.contains(state)
         return distance if support_ok else math.inf
 
     def exit_distance(self, state: np.ndarray, placed: PlacedRecord) -> float:
         state = _array(state, ndim=1)
         delta = state - placed.exit.mean
         delta[6] = (delta[6] + math.pi) % (2.0 * math.pi) - math.pi
-        covariance = placed.exit.covariance + np.eye(7) * self.config.covariance_floor
+        covariance = placed.exit.covariance + covariance_floor()
         distance = float(delta @ np.linalg.solve(covariance, delta))
-        support_ok = bool(np.all(np.abs(delta) <= placed.exit.support_radius))
+        support_ok = placed.exit.contains(state)
         return distance if support_ok else math.inf
 
     def connector_distance(self, left: PlacedRecord, right: PlacedRecord) -> float:
@@ -1129,7 +1282,7 @@ class CNMPlanner:
         # not erase interface mismatch from the uncertainty-aware distance.
         delta = left.exit.mean - right.entry.mean
         delta[6] = (delta[6] + math.pi) % (2.0 * math.pi) - math.pi
-        covariance = left.exit.covariance + right.entry.covariance + np.eye(7) * self.config.covariance_floor
+        covariance = left.exit.covariance + right.entry.covariance + covariance_floor()
         return float(delta @ np.linalg.solve(covariance, delta))
 
     def connector_assessment(self, left: PlacedRecord, right: PlacedRecord) -> dict[str, Any]:
@@ -1138,13 +1291,22 @@ class CNMPlanner:
         delta = left.exit.mean - right.entry.mean
         delta[6] = (delta[6] + math.pi) % (2.0 * math.pi) - math.pi
         combined_support = left.exit.support_radius + right.entry.support_radius
-        excess = np.maximum(np.abs(delta) - combined_support, 0.0)
+        # Minimize bridge time over actual sample pairs, never over the
+        # bounding box of a multimodal interface.
+        pairs = residual(left.exit.support_samples[:, None, :], right.entry.support_samples[None, :, :])
+        differences = pairs.reshape(-1, 7)
+        if not len(differences):
+            differences = np.full((1, 7), math.inf)
+        excesses = np.maximum(np.abs(differences) - combined_support, 0.0)
         acceleration = max(self.config.maximum_bridge_acceleration, 1.0e-12)
         yaw_rate = max(self.config.maximum_bridge_yaw_rate, 1.0e-12)
-        position_times = np.sqrt(2.0 * excess[:3] / acceleration)
-        velocity_times = excess[3:6] / acceleration
-        yaw_time = excess[6] / yaw_rate
-        required_duration = float(max(np.max(position_times), np.max(velocity_times), yaw_time))
+        times = np.maximum.reduce((
+            np.sqrt(2 * np.linalg.norm(excesses[:, :3], axis=1) / acceleration),
+            np.linalg.norm(excesses[:, 3:6], axis=1) / acceleration,
+            excesses[:, 6] / yaw_rate,
+        ))
+        best = int(np.argmin(times))
+        excess, delta, required_duration = excesses[best], differences[best], float(times[best])
         transition = f"{left.record.command.mode}>{right.record.command.mode}"
         interaction_modes_compatible = transition in self.config.allowed_mode_transitions
         support_reachable = (
@@ -1171,16 +1333,12 @@ class CNMPlanner:
     def connector_support_overlap(self, left: PlacedRecord, right: PlacedRecord) -> bool:
         return bool(self.connector_assessment(left, right)["support_reachable"])
 
-    def connector_probability(self, distance: float, bridge_effort: float = 0.0) -> float:
-        if not math.isfinite(distance):
-            return 0.0
-        normalized = max(0.0, distance) / max(self.config.connector_threshold, 1.0e-12)
-        return math.exp(-0.5 * (normalized + bridge_effort**2))
-
     def _command_supported(self, record: ExperienceRecord) -> bool:
         return (
             record.command.mode in self.config.allowed_modes
-            and record.command.horizon <= self.config.maximum_horizon
+            and 0.0 < record.command.horizon <= self.config.maximum_horizon
+            and np.isfinite(record.command.terminal_yaw)
+            and len(record.command.waypoints) > 0 and np.isfinite(record.command.waypoints).all()
             and float(np.linalg.norm(record.command.terminal_velocity)) <= self.config.maximum_terminal_speed
         )
 
@@ -1194,9 +1352,11 @@ class CNMPlanner:
         candidates = [
             record for record in self.library.records.values()
             if record.role == role
+            and record.created_time <= logical_time
             and record.context.split("_", 1)[0] == family
             and self.library._context_weight(record.context, context) > 0.0
             and self._command_supported(record)
+            and record.structural_key.shape == key.shape
             and float(np.linalg.norm(record.structural_key - key)) <= self.config.structural_distance_threshold
         ]
         candidates.sort(
@@ -1222,9 +1382,15 @@ class CNMPlanner:
         predecessor: PlacedRecord | None = None,
         predecessor_state: np.ndarray | None = None,
         placement_yaws: tuple[float, ...] | None = None,
+        goal_state: np.ndarray | None = None,
+        goal_radius: float = 0.35,
+        velocity_tolerance: float = 0.35,
+        heading_tolerance: float = math.radians(12.0),
+        clearance_check: Callable[[PlacedRecord], bool] | None = None,
+        connector_clearance: Callable[[np.ndarray, np.ndarray], bool] | None = None,
     ) -> tuple[list[PlacedRecord], dict[str, Any]]:
         started = time.perf_counter()
-        if not (len(required_roles) == len(anchors) == len(structural_keys)):
+        if not required_roles or not (len(required_roles) == len(anchors) == len(structural_keys)):
             raise ValueError("roles, anchors, and structural keys must have equal length")
         if placement_yaws is None:
             placement_yaws = tuple(0.0 if direction > 0 else math.pi for _ in required_roles)
@@ -1244,6 +1410,8 @@ class CNMPlanner:
                 None if predecessor_state is None else np.round(predecessor_state, 7).tolist()
             ),
             "library_digest": self.library.digest(),
+            "goal": None if goal_state is None else np.asarray(goal_state).tolist(),
+            "goal_tolerances": [goal_radius, velocity_tolerance, heading_tolerance],
         }
         query_id = hashlib.sha256(json.dumps(query_payload, sort_keys=True).encode("utf-8")).hexdigest()[:24]
         if len(required_roles) > self.config.max_depth:
@@ -1266,16 +1434,30 @@ class CNMPlanner:
         for role, anchor, key, placement_yaw in zip(
             required_roles, anchors, structural_keys, placement_yaws
         ):
-            candidates = [
-                self.place(record, anchor, direction, placement_yaw=placement_yaw)
-                for record in self.retrieve(role, key, context, logical_time)
-            ]
-            retrieved_candidates += len(candidates)
+            quota = (self.config.retrieval_limit-retrieved_candidates) // (len(required_roles)-len(candidate_layers))
+            if quota <= 0:
+                return [], {"supported": False, "reason": "retrieval_limit", "expanded": 0}
+            retrieved = self.retrieve(role, key, context, logical_time)[:quota]
+            retrieved_candidates += len(retrieved)
+            candidates = [self.place(record, anchor, direction, placement_yaw=placement_yaw)
+                          for record in retrieved]
+            rejection = f"missing_role:{role}"
+            if candidates and clearance_check is not None:
+                rejection = f"placement_clearance:{role}"
+                candidates = [p for p in candidates if clearance_check(p)]
+            if candidates and goal_state is not None and len(candidate_layers) == len(required_roles) - 1:
+                rejection = "terminal_goal_gate"
+                def reaches_goal(placed):
+                    error = residual(placed.exit.mean, goal_state)
+                    return (np.linalg.norm(error[:3]) <= goal_radius
+                            and np.linalg.norm(error[3:6]) <= velocity_tolerance
+                            and abs(error[6]) <= heading_tolerance)
+                candidates = [p for p in candidates if reaches_goal(p)]
             if not candidates:
                 return [], {
                     "supported": False,
                     "query_id": query_id,
-                    "reason": f"missing_role:{role}",
+                    "reason": rejection,
                     "expanded": 0,
                     "retrieved_candidates": retrieved_candidates,
                     "connector_checks": 0,
@@ -1372,9 +1554,12 @@ class CNMPlanner:
                     and bool(assessment["bridge_observed_free"])
                     and connector <= self.config.connector_threshold
                 )
-                probability = self.connector_probability(
-                    connector, float(assessment["bridge_effort"])
+                if connector_clearance is not None:
+                    accepted = accepted and bool(connector_clearance(predecessor_state[:3], candidate.entry.mean[:3]))
+                probability = self.library.transition_score(
+                    predecessor.record.record_id, candidate.record.record_id, context, logical_time
                 )
+                accepted = accepted and probability > 0
                 edge_audit.append({
                     "edge_type": "measured_exit_to_entry",
                     "source_record_id": predecessor.record.record_id,
@@ -1422,14 +1607,14 @@ class CNMPlanner:
 
         def node_cost(placed: PlacedRecord, reliability: float) -> tuple[float, dict[str, float]]:
             duration = self.library.duration(placed.record.record_id, context, logical_time)
-            covariance = placed.exit.covariance + np.eye(7) * self.config.covariance_floor
+            covariance = placed.exit.covariance + covariance_floor()
             _, normalized_logdet = np.linalg.slogdet(
                 np.eye(7) + covariance / max(self.config.covariance_floor, 1.0e-12)
             )
             age = max(0.0, logical_time - placed.record.created_time)
             terms = {
                 "duration": duration / max(self.config.duration_scale, 1.0e-12),
-                "reliability": -self.config.reliability_weight * math.log(max(reliability, 1.0e-12)),
+                "reliability": -self.config.reliability_weight * math.log(reliability) if reliability > 0 else math.inf,
                 "uncertainty": self.config.uncertainty_weight * float(normalized_logdet),
                 "age": self.config.age_weight * age / max(self.config.age_scale, 1.0e-12),
                 "congestion": (
@@ -1439,14 +1624,8 @@ class CNMPlanner:
             }
             return sum(terms.values()), terms
 
-        # This is a layered graph, so an admissible A* heuristic is available
-        # without learning an additional value function: for every remaining
-        # layer, add the least possible record cost and assume zero connector
-        # cost.  The bound cannot overestimate a completion because all actual
-        # connector and bridge terms are non-negative.  Keeping g and f
-        # separate is essential; the previous implementation put g directly
-        # on the heap and was therefore bounded Dijkstra rather than the
-        # bounded A* search specified by the method.
+        # A lower bound for A* sums the cheapest node in each remaining
+        # layer. All omitted connector and bridge costs are nonnegative.
         layer_node_costs: list[list[float]] = []
         for candidates in candidate_layers:
             costs = []
@@ -1466,6 +1645,8 @@ class CNMPlanner:
         frontier: list[tuple[float, float, int, int, tuple[int, ...], float]] = []
         for index, placed in enumerate(candidate_layers[0]):
             reliability = self.library.reliability(placed.record.record_id, context, logical_time)
+            if reliability <= 0:
+                continue
             path_cost = layer_node_costs[0][index]
             connector_probability = 1.0
             if predecessor is not None:
@@ -1475,6 +1656,7 @@ class CNMPlanner:
                 path_cost += (
                     self.config.connector_weight * connector
                     + self.config.bridge_weight * bridge_effort
+                    - self.config.reliability_weight * math.log(connector_probability)
                 )
             heapq.heappush(
                 frontier,
@@ -1484,8 +1666,8 @@ class CNMPlanner:
                     0,
                     index,
                     (index,),
-                    math.log(max(reliability, 1.0e-12))
-                    + math.log(max(connector_probability, 1.0e-12)),
+                    math.log(reliability)
+                    + math.log(connector_probability),
                 ),
             )
         expanded = 0
@@ -1548,10 +1730,12 @@ class CNMPlanner:
                     and bridge_observed_free
                     and connector <= self.config.connector_threshold
                 )
-                connector_probability = self.connector_probability(
-                    connector,
-                    float(assessment["bridge_effort"]),
+                if connector_clearance is not None:
+                    accepted = accepted and bool(connector_clearance(left.exit.mean[:3], right.entry.mean[:3]))
+                connector_probability = self.library.transition_score(
+                    left.record.record_id, right.record.record_id, context, logical_time
                 )
+                accepted = accepted and connector_probability > 0
                 if len(edge_audit) < self.config.edge_audit_limit:
                     if accepted:
                         rejection_reason = None
@@ -1584,17 +1768,20 @@ class CNMPlanner:
                     continue
                 connector_accepted += 1
                 reliability = self.library.reliability(right.record.record_id, context, logical_time)
+                if reliability <= 0:
+                    continue
                 record_cost = layer_node_costs[layer + 1][next_index]
                 next_path_cost = (
                     path_cost
                     + record_cost
                     + self.config.connector_weight * connector
                     + self.config.bridge_weight * float(assessment["bridge_effort"])
+                    - self.config.reliability_weight * math.log(connector_probability)
                 )
                 next_log_reliability = (
                     log_chain_reliability
-                    + math.log(max(reliability, 1.0e-12))
-                    + math.log(max(connector_probability, 1.0e-12))
+                    + math.log(reliability)
+                    + math.log(connector_probability)
                 )
                 heapq.heappush(
                     frontier,

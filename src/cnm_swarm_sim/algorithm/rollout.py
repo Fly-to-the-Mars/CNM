@@ -12,7 +12,9 @@ import numpy as np
 
 from ..env import CNMSwarmEnv
 from .eef import EEFNavigator
-from .memory import InterfaceSummary, PlacedRecord
+from .memory import CNMLibrary, InterfaceSummary, PlacedRecord
+from .attempts import AttemptLog, maneuver
+from .verification import covariance_floor, residual
 
 
 MODE_INDEX = {"progress": 0, "pass": 1, "yield": 2, "stop": 3}
@@ -57,6 +59,7 @@ class PhysicalRolloutResult:
     ordered_checkpoints_reached: list[int]
     ordered_checkpoint_totals: list[int]
     per_drone_success: list[bool]
+    execution_events: list[dict[str, Any]]
 
     def to_dict(self) -> dict[str, Any]:
         payload = self.__dict__.copy()
@@ -123,14 +126,13 @@ def _entry_interface_contains(
     yaw: float,
     interface: InterfaceSummary,
     *,
-    covariance_floor: float = 0.025,
     threshold: float = 14.1,
 ) -> tuple[bool, float]:
     state = np.concatenate((position, velocity, (yaw,)))
     delta = state - interface.mean
     delta[6] = (delta[6] + math.pi) % (2.0 * math.pi) - math.pi
-    support_ok = bool(np.all(np.abs(delta) <= interface.support_radius))
-    covariance = interface.covariance + np.eye(7) * covariance_floor
+    support_ok = interface.contains(state)
+    covariance = interface.covariance + covariance_floor()
     distance = float(delta @ np.linalg.solve(covariance, delta))
     return support_ok and distance <= threshold, distance
 
@@ -140,6 +142,11 @@ def run_physical_rollout(
     navigator: EEFNavigator,
     paths: list[list[PlacedRecord]],
     *,
+    libraries: list[CNMLibrary] | None = None,
+    contexts: list[str] | None = None,
+    goal_states: list[np.ndarray | None] | None = None,
+    session_id: str = "",
+    logical_time: float = 50.,
     speed: float = 1.2,
     max_steps: int = 420,
     waypoint_tolerance: float = 0.38,
@@ -160,7 +167,7 @@ def run_physical_rollout(
     lane_spacing: float = 0.36,
     stop_at_final_waypoint: bool = False,
     external_peer_safety: bool = False,
-    peer_safety_activation: float = 0.60,
+    peer_safety_activation: float = 0.32,
     interface_lookahead_braking: bool = False,
     interface_braking_radius: float = 4.0,
     interface_approach_speed: float = 2.0,
@@ -182,7 +189,13 @@ def run_physical_rollout(
         raise ValueError("ordered checkpoints must have shape N by 3")
     perturbation = perturbation or RolloutPerturbation()
     rng = np.random.default_rng(seed)
+    if not 0 <= maximum_bridge_seconds <= 0.35:
+        raise ValueError("bridge budget must be between zero and 0.35 seconds")
+    if libraries is not None and len(libraries) != len(paths):
+        raise ValueError("each agent requires one private library")
     flattened = [flatten_composed_path(path) for path in paths]
+    placements = [{item.record.record_id: item for item in path} for path in paths]
+    attempts = AttemptLog(env, navigator, libraries, seed, session_id, logical_time, contexts)
     if any(points.shape[0] == 0 for points, _, _, _, _ in flattened):
         raise ValueError("unsupported CNM path cannot be executed")
     # Preserve a small lane offset for members travelling in the same
@@ -248,7 +261,8 @@ def run_physical_rollout(
     ]
     checkpoint_indices = np.zeros(env.config.num_drones, dtype=np.int64)
     replan_events: list[dict[str, Any]] = []
-    min_clearance = float("inf")
+    clearance = env.center_clearance()
+    min_clearance = float(clearance.min())
     min_separation = float("inf")
     previous_velocity = env.vel.copy()
     previous_acceleration = np.zeros_like(previous_velocity)
@@ -257,6 +271,7 @@ def run_physical_rollout(
     if step_log is not None:
         target = Path(step_log)
         target.parent.mkdir(parents=True, exist_ok=True)
+        target.with_suffix(".starts.jsonl").write_text("", encoding="utf-8")
         handle = target.open("w", encoding="utf-8")
         # The initial sample is written before the first control action so an
         # experience compiler can estimate the entry distribution from actual
@@ -280,7 +295,7 @@ def run_physical_rollout(
             + "\n"
         )
     try:
-        bridge_step_budget = int(math.ceil(
+        bridge_step_budget = int(math.floor(
             maximum_bridge_seconds / env.config.control_timestep
         ))
         for step in range(max_steps):
@@ -325,7 +340,11 @@ def run_physical_rollout(
                         float(env.rpy[drone_index, 2]),
                         pending_entry,
                     )
+                    if not target_reached and bridge_elapsed_steps >= bridge_step_budget:
+                        replan_failed[drone_index] = True
                     if target_reached:
+                        attempts.finish(drone_index, step, True, "bridge_entry")
+                        pending_entry = None
                         pending_entry_interfaces[drone_index] = None
                         bridge_attempt_started[drone_index] = -1
                         replan_events.append(
@@ -341,14 +360,24 @@ def run_physical_rollout(
                         np.linalg.norm(env.pos[drone_index] - points[index])
                         <= target_tolerance
                     )
+                if index == len(points) - 1 and goal_states and goal_states[drone_index] is not None:
+                    error = residual(attempts.state(drone_index), goal_states[drone_index])
+                    target_reached = (np.linalg.norm(error[:3]) <= min(0.35, waypoint_tolerance)
+                                      and np.linalg.norm(error[3:6]) <= 0.35
+                                      and abs(error[6]) <= math.radians(12))
                 if target_reached:
                     if index == len(points) - 1:
                         completed[drone_index] = True
+                        ok = (drone_index not in collision_drones
+                              and checkpoint_indices[drone_index] == len(ordered_checkpoints[drone_index]))
+                        attempts.finish(drone_index, step, bool(ok), "completed" if ok else "incomplete")
                     else:
                         previous_record = record_ids[index]
                         proposed_index = index + 1
                         next_record = record_ids[proposed_index]
                         callback = replan_callbacks[drone_index]
+                        if next_record != previous_record:
+                            attempts.finish(drone_index, step, drone_index not in collision_drones, "boundary")
                         if callback is not None and next_record != previous_record:
                             decision = callback(
                                 drone_index,
@@ -386,12 +415,10 @@ def run_physical_rollout(
                             }
                             replan_events.append(event)
                             if not suffix:
-                                if bridge_attempt_started[drone_index] < 0:
-                                    bridge_attempt_started[drone_index] = step
-                                elapsed_steps = step - bridge_attempt_started[drone_index]
-                                if elapsed_steps > bridge_step_budget:
-                                    replan_failed[drone_index] = True
+                                # No supported continuation. Do not execute the rejected suffix.
+                                replan_failed[drone_index] = True
                             else:
+                                placements[drone_index].update({p.record.record_id: p for p in suffix})
                                 # Enter directly when the measured state is
                                 # already supported by the next record.  A
                                 # physical bridge is used only for a reachable
@@ -405,6 +432,7 @@ def run_physical_rollout(
                                     suffix[0].entry,
                                 )
                                 if direct_entry:
+                                    attempts.direct(drone_index, suffix[0], step)
                                     bridge_attempt_started[drone_index] = -1
                                     pending_entry_interfaces[drone_index] = None
                                     replan_events.append(
@@ -428,8 +456,9 @@ def run_physical_rollout(
                                     point_velocities,
                                     point_yaws,
                                 ) = flattened[drone_index]
-                                waypoint_index[drone_index] = 0
-                                index = 0
+                                index = 1 if direct_entry else 0
+                                waypoint_index[drone_index] = index
+                                pending_entry = pending_entry_interfaces[drone_index]
                         else:
                             waypoint_index[drone_index] = proposed_index
                             index = proposed_index
@@ -507,6 +536,17 @@ def run_physical_rollout(
                     )
                 ):
                     selected_by_drone[drone_index].append(record_ids[index])
+            for i, pending in enumerate(attempts.pending):
+                if pending and libraries and not pending[1]["bridge"]:
+                    elapsed = (step - pending[1]["start_step"]) * env.config.control_timestep
+                    if elapsed >= pending[1]["command"][7]:
+                        replan_failed[i] = True
+            if bool(np.all(completed)) or bool(np.any(replan_failed)):
+                break
+            current = [placements[i][name.removeprefix("bridge_to:")] for i, name in enumerate(active_records)]
+            commands = np.stack([maneuver(item, env.pos[i], active_records[i].startswith("bridge_to:"))
+                                 for i, item in enumerate(current)])
+            navigator.maneuver_commands = commands
             policy_observation = observation
             if perturbation.ray_dropout or perturbation.ray_noise:
                 policy_observation = {key: value.copy() for key, value in observation.items()}
@@ -517,6 +557,14 @@ def run_physical_rollout(
                 if perturbation.ray_noise:
                     rays += rng.normal(0.0, perturbation.ray_noise, size=rays.shape)
                     np.clip(rays, 0.0, 1.0, out=rays)
+            if hasattr(navigator.model, "rays"):
+                depth = env.depth_image(navigator.model.rays.cpu().numpy(), navigator.model.config.ray_range)
+                if perturbation.ray_dropout:
+                    depth[rng.random(depth.shape) < perturbation.ray_dropout] = navigator.model.config.ray_range
+                if perturbation.ray_noise:
+                    depth += rng.normal(0., perturbation.ray_noise, depth.shape)
+                    np.clip(depth, 0., navigator.model.config.ray_range, out=depth)
+                policy_observation["depth"] = depth
             action = navigator.act(
                 policy_observation,
                 env.pos.copy(),
@@ -556,6 +604,14 @@ def run_physical_rollout(
             action[:, :3] *= perturbation.action_scale
             if perturbation.action_noise:
                 action[:, :3] += rng.normal(0.0, perturbation.action_noise, size=action[:, :3].shape)
+            for i, placed in enumerate(current):
+                if not completed[i]:
+                    start = attempts.begin(i, placed, step, clearance[i], commands[i],
+                                           active_records[i].startswith("bridge_to:"))
+                    if handle is not None and start is not None:
+                        # Persist separately so JSONL telemetry remains one row per time sample.
+                        with target.with_suffix(".starts.jsonl").open("a", encoding="utf-8") as stream:
+                            stream.write(json.dumps(start, separators=(",", ":"))+"\n")
             action_buffer.append(action.astype(np.float32))
             applied = action_buffer.pop(0)
             observation, _, terminated, truncated, info = env.step(applied)
@@ -572,8 +628,9 @@ def run_physical_rollout(
                     collision_drones.add(int(event["drone_a"]))
                 if event.get("drone_b") is not None:
                     collision_drones.add(int(event["drone_b"]))
-            if observation["rays"].size:
-                min_clearance = min(min_clearance, float(observation["rays"].min() * env.config.ray_range))
+            clearance = env.center_clearance()
+            attempts.observe(clearance)
+            min_clearance = min(min_clearance, float(clearance.min()))
             min_separation = min(min_separation, float(info["minimum_separation"]))
             velocity = env.vel.copy()
             acceleration = (velocity - previous_velocity) / env.config.control_timestep
@@ -603,7 +660,22 @@ def run_physical_rollout(
                     )
                     + "\n"
                 )
-            if bool(np.all(completed)) or bool(np.any(replan_failed)) or terminated or truncated:
+            if collision_drones:
+                break
+            # Give the final permitted integration step its endpoint check.
+            # Do not call the controller again after the deadline.
+            if truncated or step + 1 == max_steps:
+                for i, (points, _, _, _, _) in enumerate(flattened):
+                    if waypoint_index[i] != len(points)-1 or pending_entry_interfaces[i] is not None:
+                        continue
+                    if goal_states and goal_states[i] is not None:
+                        error = residual(attempts.state(i), goal_states[i])
+                        reached = (np.linalg.norm(error[:3]) <= min(0.35, waypoint_tolerance)
+                                   and np.linalg.norm(error[3:6]) <= 0.35
+                                   and abs(error[6]) <= math.radians(12))
+                    else:
+                        reached = np.linalg.norm(env.pos[i]-points[-1]) <= waypoint_tolerance
+                    completed[i] |= reached
                 break
     finally:
         if handle is not None:
@@ -628,6 +700,10 @@ def run_physical_rollout(
         & ~replan_failed
         & np.asarray([index not in collision_drones for index in range(len(paths))])
     )
+    for i, ok in enumerate(per_drone_success):
+        reason = ("collision" if i in collision_drones else "safety_stop" if np.any(replan_failed)
+                  else "interrupted" if collision_drones else "timeout")
+        attempts.finish(i, steps, bool(ok), "completed" if ok else reason)
     return PhysicalRolloutResult(
         success=success,
         steps=steps,
@@ -651,4 +727,5 @@ def run_physical_rollout(
         ordered_checkpoints_reached=checkpoint_indices.astype(int).tolist(),
         ordered_checkpoint_totals=[len(points) for points in ordered_checkpoints],
         per_drone_success=per_drone_success.astype(bool).tolist(),
+        execution_events=attempts.events,
     )

@@ -16,8 +16,7 @@ class EnvConfig:
     episode_seconds: float = 20.0
     gui: bool = False
     scenario: str = "compositional_industrial"
-    # Controlled context geometry surrounding the registered CNM modules.
-    # ``canonical`` reproduces the original benchmark exactly.
+    # Geometry surrounding the navigation modules.
     layout_variant: str = "canonical"
     # Registered task identifier used only by ``reconfigurable_industrial``.
     reconfigurable_task_id: str = ""

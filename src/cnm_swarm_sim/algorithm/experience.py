@@ -17,6 +17,7 @@ from typing import Any, Iterable
 
 import numpy as np
 
+from .verification import verify_execution, validated_indices
 from .memory import CommandTemplate, ExecutionEvent, ExperienceRecord, InterfaceSummary
 
 
@@ -32,12 +33,10 @@ def _rotation(direction: int) -> np.ndarray:
 
 @dataclass(frozen=True)
 class CompilerConfig:
-    # Registered manuscript defaults.  These belong to the frozen stack W*;
-    # deployment code must not relax them in response to a difficult query.
+    # These verification thresholds remain fixed across deployments.
     min_successes: int = 3
     minimum_clearance: float = 0.25
     huber_k: float = 1.5
-    support_quantile: float = 0.975
     covariance_shrinkage: float = 0.08
     command_points: int = 6
     entry_floor: tuple[float, ...] = (0.10, 0.10, 0.10, 0.15, 0.15, 0.15, math.radians(5.0))
@@ -74,6 +73,13 @@ class FlightSegment:
     predicted_exit_covariance: np.ndarray | None = None
     calibration_version: str = "simulation-v1"
     hardware_class: str = "homogeneous-pybullet"
+    reset_id: str = ""
+    session_id: str = ""
+    attempt_id: str = ""
+    selected_record_id: str = ""
+    command_admissible: bool = False
+    command: tuple[float, ...] = ()
+    setting: str = "simulation"
 
     def __post_init__(self) -> None:
         self.structural_key = np.asarray(self.structural_key, dtype=np.float64)
@@ -177,6 +183,13 @@ class FlightSegment:
             duration=float(result["completion_time"]),
             minimum_clearance=float(result.get("minimum_clearance") or 0.0),
             reason="completed" if result["success"] else "physical_failure",
+            reset_id=str(result.get("reset_id", "")),
+            session_id=str(result.get("session_id", "")),
+            attempt_id=str(result.get("attempt_id", "")),
+            selected_record_id=str(result.get("selected_record_id", "")),
+            command_admissible=bool(result.get("command_admissible", False)),
+            command=tuple(result.get("command", ())),
+            setting=str(result.get("setting", "simulation")),
             predicted_exit_mean=result.get("predicted_exit_mean"),
             predicted_exit_covariance=result.get("predicted_exit_covariance"),
             calibration_version=str(result.get("calibration_version", "simulation-v1")),
@@ -235,8 +248,7 @@ def _robust_interface(states: np.ndarray, floor: np.ndarray, support_floor: np.n
     diagonal = np.maximum(np.diag(covariance), floor**2)
     covariance = (1.0 - cfg.covariance_shrinkage) * covariance + cfg.covariance_shrinkage * np.diag(diagonal)
     covariance[np.diag_indices_from(covariance)] = np.maximum(np.diag(covariance), floor**2)
-    support = np.quantile(np.abs(residual), cfg.support_quantile, axis=0)
-    support = np.maximum(support, support_floor)
+    support = support_floor.copy()
     centre[6] = float(_wrap(centre[6]))
     finite_support = values.copy()
     finite_support[:, 6] = np.asarray(_wrap(finite_support[:, 6]))
@@ -245,36 +257,15 @@ def _robust_interface(states: np.ndarray, floor: np.ndarray, support_floor: np.n
     )
 
 
-def _terminal_gate(
-    segment: FlightSegment,
-    empirical_reference: InterfaceSummary,
-    cfg: CompilerConfig,
-) -> tuple[bool, dict[str, float]]:
-    observed = segment.canonical_state(segment.exit_state)
-    if segment.predicted_exit_mean is None:
-        reference = empirical_reference.mean
-        covariance = empirical_reference.covariance
-    else:
-        reference = segment.predicted_exit_mean
-        covariance = segment.predicted_exit_covariance
-        assert covariance is not None
-    residual = observed - reference
-    residual[6] = float(_wrap(residual[6]))
-    regularized = covariance + np.eye(7) * 1.0e-8
-    mahalanobis = float(residual @ np.linalg.solve(regularized, residual))
-    diagnostics = {
-        "position": float(np.linalg.norm(residual[:3])),
-        "velocity": float(np.linalg.norm(residual[3:6])),
-        "yaw": abs(float(residual[6])),
-        "mahalanobis": mahalanobis,
-    }
-    accepted = (
-        diagnostics["position"] <= cfg.maximum_terminal_position_error
-        and diagnostics["velocity"] <= cfg.maximum_terminal_velocity_error
-        and diagnostics["yaw"] <= cfg.maximum_terminal_yaw_error
-        and diagnostics["mahalanobis"] <= cfg.maximum_terminal_mahalanobis
+def verify_segment(segment: FlightSegment, cfg: CompilerConfig):
+    return verify_execution(
+        success=segment.success, command_admissible=segment.command_admissible,
+        clearance=segment.minimum_clearance, measured=segment.canonical_state(segment.exit_state),
+        forecast=segment.predicted_exit_mean, covariance=segment.predicted_exit_covariance,
+        threshold=cfg.maximum_terminal_mahalanobis, minimum_clearance=cfg.minimum_clearance,
+        tolerances=(cfg.maximum_terminal_position_error,) * 3
+                   + (cfg.maximum_terminal_velocity_error,) * 3 + (cfg.maximum_terminal_yaw_error,),
     )
-    return accepted, diagnostics
 
 
 def _resample_positions(points: np.ndarray, count: int) -> np.ndarray:
@@ -344,11 +335,13 @@ class ExperienceCompiler:
         samples = list(segments)
         successful = [
             segment for segment in samples
-            if segment.success and segment.minimum_clearance >= self.config.minimum_clearance
+            if verify_segment(segment, self.config).verified
         ]
         if len(successful) < 2 * self.config.minimum_mode_successes:
             return [self.compile(samples)]
         exit_states = np.stack([segment.canonical_state(segment.exit_state) for segment in successful])
+        yaw_ref = _circular_reference(exit_states[:, 6])
+        exit_states[:, 6] = yaw_ref + _wrap(exit_states[:, 6] - yaw_ref)
         labels = _two_mode_partition(exit_states, self.config)
         if labels is None:
             return [self.compile(samples)]
@@ -374,34 +367,31 @@ class ExperienceCompiler:
         samples = list(segments)
         if not samples:
             raise ValueError("at least one segment is required")
+        if len({segment.segment_id for segment in samples}) != len(samples):
+            raise ValueError("duplicate segment ID")
         first = samples[0]
         for segment in samples[1:]:
             identity = (segment.role, segment.context, segment.direction, segment.origin_robot, segment.immutable_hash)
             expected = (first.role, first.context, first.direction, first.origin_robot, first.immutable_hash)
-            if identity != expected or not np.allclose(segment.anchor, first.anchor):
+            if (identity != expected or not np.allclose(segment.anchor, first.anchor)
+                    or segment.setting != first.setting or segment.hardware_class != first.hardware_class
+                    or segment.calibration_version != first.calibration_version):
                 raise ValueError("a compiled record must contain one role, context, direction, origin, and anchor")
+        if len({(s.session_id, s.attempt_id or s.segment_id) for s in samples}) != len(samples):
+            raise ValueError("duplicate attempt identifier")
         successful = [segment for segment in samples if segment.success]
-        clearance_admitted = [
-            segment for segment in successful
-            if segment.minimum_clearance >= self.config.minimum_clearance
-        ]
-        if not clearance_admitted:
-            raise ValueError(f"record {first.role}/{first.context} has no clearance-admissible executions")
-        preliminary_exit = _robust_interface(
-            np.stack([segment.canonical_state(segment.exit_state) for segment in clearance_admitted]),
-            np.asarray(self.config.exit_floor),
-            np.asarray(self.config.support_floor),
-            self.config,
+        checks = {item.segment_id: verify_segment(item, self.config) for item in samples}
+        verified = [item for item in samples if checks[item.segment_id].verified]
+        indices = validated_indices(
+            np.asarray([item.canonical_state(item.entry_state) for item in verified]),
+            np.asarray([item.canonical_state(item.exit_state) for item in verified]),
+            [item.reset_id for item in verified], self.config.min_successes, np.asarray(self.config.support_floor),
         )
-        terminal_checks = {
-            segment.segment_id: _terminal_gate(segment, preliminary_exit, self.config)
-            for segment in clearance_admitted
-        }
-        admitted = [segment for segment in clearance_admitted if terminal_checks[segment.segment_id][0]]
+        admitted = [verified[i] for i in indices]
         if len(admitted) < self.config.min_successes:
             raise ValueError(
                 f"record {first.role}/{first.context} has {len(admitted)} admitted executions; "
-                f"{self.config.min_successes} required"
+                f"{self.config.min_successes} independent verified resets required"
             )
         entry_states = np.stack([segment.canonical_state(segment.entry_state) for segment in admitted])
         exit_states = np.stack([segment.canonical_state(segment.exit_state) for segment in admitted])
@@ -429,7 +419,9 @@ class ExperienceCompiler:
             terminal_velocity=exit_interface.mean[3:6],
             terminal_yaw=float(exit_interface.mean[6]),
             mode="progress",
-            horizon=float(np.median([segment.duration for segment in admitted])),
+            horizon=float(np.median([
+                segment.command[7] if len(segment.command) == 12 else segment.duration for segment in admitted
+            ])),
         )
         key = np.median(np.stack([segment.structural_key for segment in admitted]), axis=0)
         record_payload = {
@@ -449,7 +441,8 @@ class ExperienceCompiler:
         admitted_ids = {segment.segment_id for segment in admitted}
         for segment in samples:
             canonical_exit = segment.canonical_state(segment.exit_state)
-            prediction_error = float(np.linalg.norm(canonical_exit[:3] - exit_interface.mean[:3]))
+            check = checks[segment.segment_id]
+            prediction_error = check.normalized_error
             sampled = _resample_positions(segment.canonical_positions(), len(template))
             tracking_error = float(np.linalg.norm(sampled - template, axis=1).mean())
             event = ExecutionEvent.create(
@@ -458,21 +451,24 @@ class ExperienceCompiler:
                 executor_robot=segment.origin_robot,
                 context=segment.context,
                 logical_time=segment.logical_time,
-                success=segment.segment_id in admitted_ids,
+                success=segment.success,
+                verified=check.verified, verification_reason=check.reason, setting=segment.setting,
+                command_admissible=segment.command_admissible, reset_id=segment.reset_id,
+                session_id=segment.session_id or first.origin_robot,
+                attempt_id=segment.attempt_id or segment.segment_id,
+                parent_record_ids=(segment.selected_record_id,) if segment.selected_record_id else (),
+                forecast=() if segment.predicted_exit_mean is None else segment.predicted_exit_mean,
+                forecast_covariance=() if segment.predicted_exit_covariance is None
+                else segment.predicted_exit_covariance.ravel(),
                 duration=segment.duration,
                 min_clearance=segment.minimum_clearance,
                 prediction_error=prediction_error,
                 tracking_error=tracking_error,
                 event_type="attempt",
-                reason=(
-                    "compiled_success" if segment.segment_id in admitted_ids
-                    else "clearance_gate" if segment.success and segment.minimum_clearance < self.config.minimum_clearance
-                    else "terminal_gate" if segment.segment_id in terminal_checks
-                    else segment.reason
-                ),
+                reason=segment.reason if not segment.success else check.reason,
                 immutable_hash=segment.immutable_hash,
                 entry_state=segment.canonical_state(segment.entry_state),
-                command=np.mean(segment.actions, axis=0),
+                command=segment.command,
                 exit_state=canonical_exit,
                 namespace=f"experience-compiler:{segment.segment_id}",
             )
@@ -490,7 +486,7 @@ class ExperienceCompiler:
             first_event_id=first_event.event_id,
             immutable_hash=first.immutable_hash,
             evidence_event_ids={event.event_id for event in events},
-            created_time=min(segment.logical_time for segment in samples),
+            created_time=max(segment.logical_time for segment in samples),
             calibration_version=first.calibration_version,
             hardware_class=first.hardware_class,
             variant_id=variant,
@@ -503,7 +499,8 @@ class ExperienceCompiler:
             rejected_clearance=sum(segment.success and segment.minimum_clearance < self.config.minimum_clearance for segment in samples),
             rejected_outcome=sum(not segment.success for segment in samples),
             rejected_terminal_gate=sum(
-                not accepted for accepted, _ in terminal_checks.values()
+                item.success and item.minimum_clearance >= self.config.minimum_clearance
+                and not checks[item.segment_id].verified for item in samples
             ),
             entry_generalized_dispersion=_generalized_dispersion(entry.covariance),
             exit_generalized_dispersion=_generalized_dispersion(exit_interface.covariance),

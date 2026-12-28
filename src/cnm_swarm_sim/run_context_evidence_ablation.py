@@ -1,4 +1,4 @@
-"""Test whether context-conditioned evidence prevents global memory poisoning."""
+"""Measure how adverse executions affect reliability in a different context."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 
 from .algorithm.eef import EEFNavigator, load_eef_checkpoint
-from .algorithm.experience import FlightSegment
+from dataclasses import replace
 from .algorithm.memory import CNMLibrary, CNMPlanner, ExecutionEvent
 from .algorithm.protocol import MODULES
 from .algorithm.reconfigurable_protocol import reconfigurable_tasks
@@ -59,54 +59,13 @@ def _adverse_event(
         max_steps=150,
         waypoint_tolerance=0.07,
         perturbation=RolloutPerturbation(action_scale=0.0, delay_steps=2, ray_dropout=0.30),
-        seed=seed,
+        seed=seed, contexts=[ADVERSE_CONTEXT], libraries=[library], logical_time=float(60+repeat),
         step_log=log_path,
         start_velocities=np.asarray((placed.entry.mean[3:6],)),
         start_yaws=np.asarray((placed.entry.mean[6],)),
         enforce_interface_terminal_state=True,
     )
-    segment = FlightSegment.from_jsonl(
-        log_path,
-        role=record.role,
-        structural_key=record.structural_key,
-        context=ADVERSE_CONTEXT,
-        anchor=np.asarray(definition.anchor),
-        direction=1,
-        origin_robot=record.origin_robot,
-        immutable_hash=library.immutable_hash,
-        logical_time=float(60 + repeat),
-        result=result.to_dict(),
-    )
-    canonical_entry = segment.canonical_state(segment.entry_state)
-    canonical_exit = segment.canonical_state(segment.exit_state)
-    residual = canonical_exit - record.exit.mean
-    residual[6] = (residual[6] + math.pi) % (2.0 * math.pi) - math.pi
-    normalized_residual = float(np.sqrt(
-        np.sum(np.square(residual[:3] / 0.25))
-        + np.sum(np.square(residual[3:6] / 0.35))
-        + (residual[6] / math.radians(12.0)) ** 2
-    ))
-    event = ExecutionEvent.create(
-        record_id=record_id,
-        origin_robot=record.origin_robot,
-        executor_robot=library.owner_robot,
-        context=ADVERSE_CONTEXT,
-        logical_time=float(60 + repeat),
-        success=bool(result.success),
-        duration=float(result.completion_time),
-        min_clearance=float(result.minimum_clearance),
-        prediction_error=normalized_residual,
-        tracking_error=float(result.mean_acceleration) / 5.0,
-        reason="registered_actuation_loss_attempt",
-        immutable_hash=library.immutable_hash,
-        parent_event_id=record.first_event_id,
-        entry_state=canonical_entry,
-        command=record.command.terminal_velocity,
-        exit_state=canonical_exit,
-        namespace=f"context-ablation:{policy_seed}:{acquisition_seed}:{record.role}:{repeat}",
-    )
-    if not library.add_event(event):
-        raise RuntimeError("adverse event rejected")
+    event = ExecutionEvent.from_dict(result.execution_events[0])
     return event, {
         "policy_seed": policy_seed,
         "acquisition_seed": acquisition_seed,
@@ -125,31 +84,13 @@ def _collapse_context(library: CNMLibrary) -> CNMLibrary:
     """Remove context labels while preserving every outcome and provenance field."""
 
     payload = library.to_dict()
+    payload.pop("digest", None)
     payload["events"] = []
     for record_payload in payload["records"]:
         record_payload["evidence_event_ids"] = []
     collapsed = CNMLibrary.from_dict(payload)
     for original in sorted(library.events.values(), key=lambda item: item.event_id):
-        event = ExecutionEvent.create(
-            record_id=original.record_id,
-            origin_robot=original.origin_robot,
-            executor_robot=original.executor_robot,
-            context=QUERY_CONTEXT,
-            logical_time=original.logical_time,
-            success=original.success,
-            duration=original.duration,
-            min_clearance=original.min_clearance,
-            prediction_error=original.prediction_error,
-            tracking_error=original.tracking_error,
-            event_type=original.event_type,
-            reason="context_label_removed",
-            immutable_hash=original.immutable_hash,
-            parent_event_id=original.parent_event_id,
-            entry_state=original.entry_state,
-            command=original.command,
-            exit_state=original.exit_state,
-            namespace=f"context-collapsed:{original.event_id}",
-        )
+        event = replace(original, context=QUERY_CONTEXT)
         if not collapsed.add_event(event):
             raise RuntimeError("context-collapsed event rejected")
     return collapsed
@@ -163,10 +104,9 @@ def _evaluate_condition(
     seed: int,
     output: Path,
 ) -> dict[str, Any]:
-    path, diagnostics = plan_task("cnm", library, task)
+    path, diagnostics = plan_task("cnm", library, task, logical_time=90.)
     cnm_supported = bool(path)
-    execution_path = path if path else [_direct_record(task, library.immutable_hash, "context_ablation_fallback")]
-    physical = execute_task(model, library, task, condition, execution_path, output, seed)
+    physical = execute_task(model, library, task, "cnm_"+condition, path, output, seed, logical_time=90.)
     return {
         "condition": condition,
         "cnm_supported": cnm_supported,
@@ -179,17 +119,14 @@ def _evaluate_condition(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("runs/context_evidence_ablation_v2"))
-    parser.add_argument("--individual-run", type=Path, default=Path("runs/individual_cnm_reconfigurable_v2"))
-    parser.add_argument("--eef-run", type=Path, default=Path("runs/eef_training_efficiency_v5"))
+    parser.add_argument("--output", type=Path, default=Path("runs/depth_context"))
+    parser.add_argument("--individual-run", type=Path, default=Path("runs/depth_individual"))
+    parser.add_argument("--eef-run", type=Path, default=Path("runs/depth_s2"))
     parser.add_argument(
         "--adverse-repeats",
         type=int,
         default=30,
-        help=(
-            "Independent actuation-loss attempts per response. The registered "
-            "stress dose is 30; it is evaluated against the unchanged chain-reliability gate."
-        ),
+        help="Independent actuation-loss attempts per response (default 30).",
     )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--policy-limit", type=int)
@@ -220,19 +157,28 @@ def main() -> None:
     adverse_rows: list[dict[str, Any]] = []
     trial_rows: list[dict[str, Any]] = []
     for policy_seed in policies:
-        model, _ = load_eef_checkpoint(
-            _checkpoint(args.eef_run, policy_seed), device=args.device, allow_source_rebind=True
+        model, checkpoint = load_eef_checkpoint(
+            _checkpoint(args.eef_run, policy_seed), device=args.device, allow_source_rebind=False
         )
+        manifests = json.loads((args.individual_run / "frozen_stack_manifests.json").read_text(encoding="utf-8"))
+        manifest = next(item for item in manifests if item["policy_seed"] == policy_seed)
+        if manifest["policy_sha256"] != checkpoint["immutable_sha256"]:
+            raise ValueError("the memory and policy were produced by different stacks")
         for acquisition_seed in acquisitions:
             cell_output = args.output / "cells" / f"policy_{policy_seed}" / f"acq_{acquisition_seed}"
             bundle_path = cell_output / "cell_results.json"
+            source = args.individual_run / "cells" / f"policy_{policy_seed}" / f"acq_{acquisition_seed}" / "private_memory.json"
+            library = CNMLibrary.from_dict(json.loads(source.read_text(encoding="utf-8")))
+            if library.immutable_hash != manifest["frozen_stack_sha256"]:
+                raise ValueError("incompatible memory snapshot")
+            signature = [library.digest(), adverse_repeats, task.task_id]
             if args.resume and bundle_path.exists():
                 bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+                if not bundle.get("complete") or bundle.get("signature") != signature:
+                    raise ValueError("incompatible context ablation resume bundle")
                 adverse_rows.extend(bundle["adverse_attempts"])
                 trial_rows.extend(bundle["evaluation"])
                 continue
-            source = args.individual_run / "cells" / f"policy_{policy_seed}" / f"acq_{acquisition_seed}" / "private_memory.json"
-            library = CNMLibrary.from_dict(json.loads(source.read_text(encoding="utf-8")))
             cell_adverse: list[dict[str, Any]] = []
             env = CNMSwarmEnv(EnvConfig(num_drones=1, ray_count=model.config.ray_count, neighbor_k=0, episode_seconds=8.0))
             try:
@@ -265,12 +211,12 @@ def main() -> None:
                     "frozen_stack_sha256": candidate.immutable_hash,
                     **row,
                 })
-            _write_json(bundle_path, {"complete": True, "adverse_attempts": cell_adverse, "evaluation": cell_trials})
+            _write_json(bundle_path, {"complete": True, "signature": signature, "adverse_attempts": cell_adverse, "evaluation": cell_trials})
             adverse_rows.extend(cell_adverse)
             trial_rows.extend(cell_trials)
             print(json.dumps({"stage": "cell", "policy_seed": policy_seed, "acquisition_seed": acquisition_seed}), flush=True)
-    _write_csv(args.output / "source_data" / "adverse_attempts.csv", adverse_rows)
-    _write_csv(args.output / "source_data" / "context_ablation_trials.csv", trial_rows)
+    _write_csv(args.output / "trials" / "adverse_attempts.csv", adverse_rows)
+    _write_csv(args.output / "trials" / "context_ablation_trials.csv", trial_rows)
     conditions: dict[str, Any] = {}
     for condition in ("context_conditioned", "context_removed"):
         rows = [row for row in trial_rows if row["condition"] == condition]
@@ -296,12 +242,7 @@ def main() -> None:
         "registered_task": task.task_id,
         "stress_protocol": {
             "perturbation": "zero actuation with two-step delay and 30% ray dropout",
-            "dose_fixed_before_full_multiseed_run": True,
-            "dose_selection": (
-                "A one-policy/one-acquisition mechanism calibration selected the smallest "
-                "round dose tested that crossed the unchanged chain-reliability gate. "
-                "The full 5x3 run is reported descriptively."
-            ),
+            "attempts_per_record": adverse_repeats,
             "planner_threshold_modified": False,
         },
         "all_adverse_attempts_retained": True,

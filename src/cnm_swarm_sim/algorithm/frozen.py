@@ -13,13 +13,13 @@ from .memory import PlannerConfig
 
 
 def _source_sha256(filename: str) -> str:
-    path = Path(__file__).with_name(filename)
+    path = Path(__file__).parent / filename
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 @dataclass(frozen=True)
 class FrozenStackManifest:
-    """Serializable definition of every component assigned to manuscript W*."""
+    """Immutable policy, calibration and operator identities for the execution stack."""
 
     policy_sha256: str
     policy_config: dict[str, Any]
@@ -68,6 +68,10 @@ def build_frozen_stack_manifest(
         command_vocabulary=tuple(planner_config.allowed_modes),
         operator_source_sha256={
             name: _source_sha256(name)
-            for name in ("eef.py", "experience.py", "memory.py", "rollout.py")
+            for name in ("eef.py", "depth_eef.py", "experience.py", "memory.py", "rollout.py",
+                         "attempts.py", "verification.py", "reconfigurable_protocol.py", "protocol.py",
+                         "frozen.py", "../depth_benchmark.py", "../config.py", "../env.py",
+                         "../run_reconfigurable_individual_cnm.py",
+                         "../run_collective_cnm_experiment.py")
         },
     )

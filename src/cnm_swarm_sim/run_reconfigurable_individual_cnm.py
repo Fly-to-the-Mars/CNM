@@ -1,9 +1,4 @@
-"""Formal unseen-order and new-placement individual CNM experiment.
-
-This runner never writes to the protected Fig. 2 v5 or Fig. 3 v2 studies.  It
-uses their frozen EEF checkpoints, recompiles experience from new append-only
-physical telemetry, and evaluates all registered module permutations.
-"""
+"""Evaluate first attempts, memory growth and deletion controls on unseen compositions."""
 
 from __future__ import annotations
 
@@ -29,6 +24,7 @@ from .algorithm.memory import (
     CNMPlanner,
     CommandTemplate,
     ExperienceRecord,
+    ExecutionEvent,
     InterfaceSummary,
     PlacedRecord,
     PlannerConfig,
@@ -96,6 +92,58 @@ def _scaffold(record: ExperienceRecord, direction: int = 1) -> list[PlacedRecord
     return path
 
 
+def _screen_acquisition_path(env, placed, margin):
+    """Use privileged geometry only for the single-module collection guide.
+
+    Preserve entry, exit and terminal motion. Reroute intermediate waypoints
+    when a segment runs closer than the admission distance plus tracking margin.
+    """
+    points = np.vstack((placed.entry.mean[:3], placed.waypoints))
+    offsets = np.vstack((np.zeros(3), np.eye(3)*0.12, -np.eye(3)*0.12))
+    for i in range(1, len(points)-1):
+        candidates = points[i] + offsets
+        segments = np.concatenate((np.linspace(points[i-1], candidates, 48),
+                                   np.linspace(candidates, points[i+1], 48)), axis=0)
+        d = env.center_clearance(segments.reshape(-1, 3)).reshape(-1, len(offsets)).min(0)
+        if d[0] < margin:
+            points[i] = candidates[np.argmax(np.minimum(d, margin))]
+    placed.waypoints = points[1:]
+
+
+def collection_guide(env, role, owner, frozen_hash, logical_time, planner_config, compiler_config):
+    """Build one single-module command. Its waypoints never become measured support."""
+    context = "east_nominal"
+    definition = MODULES[role]
+    scaffold, _ = make_verified_record(
+        role,
+        1,
+        origin_robot=owner,
+        immutable_hash=frozen_hash,
+        context=context,
+        logical_time=logical_time,
+    )
+    # Tangents guide collection. Only measured states enter the fitted interfaces.
+    world_points = definition.world_waypoints(1)
+    entry_tangent = world_points[1] - world_points[0]
+    exit_tangent = world_points[-1] - world_points[-2]
+    entry_tangent /= max(np.linalg.norm(entry_tangent), 1.0e-9)
+    exit_tangent /= max(np.linalg.norm(exit_tangent), 1.0e-9)
+    entry_velocity = 0.68 * entry_tangent
+    exit_velocity = 0.68 * exit_tangent
+    entry_yaw = math.atan2(float(entry_tangent[1]), float(entry_tangent[0]))
+    exit_yaw = math.atan2(float(exit_tangent[1]), float(exit_tangent[0]))
+    scaffold.entry.mean[3:6] = entry_velocity
+    scaffold.entry.mean[6] = entry_yaw
+    scaffold.exit.mean[3:6] = exit_velocity
+    scaffold.exit.mean[6] = exit_yaw
+    scaffold.command.terminal_velocity = exit_velocity
+    scaffold.command.terminal_yaw = exit_yaw
+    scaffold.command.horizon = planner_config.maximum_horizon
+    path = _scaffold(scaffold)
+    _screen_acquisition_path(env, path[0], compiler_config.minimum_clearance + 0.06)
+    return path
+
+
 def acquire_library(
     model: Any,
     frozen_hash: str,
@@ -104,13 +152,18 @@ def acquire_library(
     output: Path,
     *,
     attempts: int = 5,
+    roles: tuple[str, ...] = ROLE_ORDER,
     planner_config: PlannerConfig | None = None,
     compiler_config: CompilerConfig | None = None,
 ) -> tuple[CNMLibrary, list[dict[str, Any]], list[dict[str, Any]]]:
-    """Compile canonical single-module flights into one private CNM."""
+    """Compile the requested single-module flights into one private memory."""
+    if not roles or not set(roles).issubset(ROLE_ORDER) or len(set(roles)) != len(roles):
+        raise ValueError("supply a nonempty set of distinct navigation modules")
 
     planner_config = planner_config or PlannerConfig()
     compiler_config = compiler_config or CompilerConfig()
+    if not hasattr(model, "module_samples") or model.module_samples.item() < 3:
+        raise ValueError("memory acquisition requires a depth checkpoint with independent module calibration")
     compiler = ExperienceCompiler(compiler_config)
     owner = f"uav_p{policy_seed}_a{acquisition_seed}"
     library = CNMLibrary(owner, frozen_hash, planner_config)
@@ -126,39 +179,15 @@ def acquire_library(
     )
     try:
         for role_index, role in enumerate(ROLE_ORDER):
+            if role not in roles:
+                continue
             definition = MODULES[role]
             context = "east_nominal"
             segments: list[FlightSegment] = []
             for attempt in range(attempts):
                 logical_time = float(role_index * attempts + attempt)
-                scaffold, _ = make_verified_record(
-                    role,
-                    1,
-                    origin_robot=owner,
-                    immutable_hash=frozen_hash,
-                    context=context,
-                    logical_time=logical_time,
-                )
-                # The legacy four-module PoC used +x for every interface.
-                # Formal acquisition derives the entry and exit state from the
-                # actual local path tangents; this is collection scaffolding,
-                # while the retained interface still comes only from telemetry.
-                world_points = definition.world_waypoints(1)
-                entry_tangent = world_points[1] - world_points[0]
-                exit_tangent = world_points[-1] - world_points[-2]
-                entry_tangent /= max(np.linalg.norm(entry_tangent), 1.0e-9)
-                exit_tangent /= max(np.linalg.norm(exit_tangent), 1.0e-9)
-                entry_velocity = 0.68 * entry_tangent
-                exit_velocity = 0.68 * exit_tangent
-                entry_yaw = math.atan2(float(entry_tangent[1]), float(entry_tangent[0]))
-                exit_yaw = math.atan2(float(exit_tangent[1]), float(exit_tangent[0]))
-                scaffold.entry.mean[3:6] = entry_velocity
-                scaffold.entry.mean[6] = entry_yaw
-                scaffold.exit.mean[3:6] = exit_velocity
-                scaffold.exit.mean[6] = exit_yaw
-                scaffold.command.terminal_velocity = exit_velocity
-                scaffold.command.terminal_yaw = exit_yaw
-                path = _scaffold(scaffold)
+                path = collection_guide(env, role, owner, frozen_hash, logical_time,
+                                        planner_config, compiler_config)
                 trial_seed = _stable_seed("formal-acquisition", policy_seed, acquisition_seed, role, attempt)
                 rng = np.random.default_rng(trial_seed)
                 perturbation = RolloutPerturbation(
@@ -174,7 +203,8 @@ def acquire_library(
                 result = run_physical_rollout(
                     env,
                     EEFNavigator(model),
-                    path and [path],
+                    [path],
+                    logical_time=logical_time, session_id=f"acq-{owner}-{role}-{attempt}",
                     speed=0.94,
                     max_steps=720,
                     # Record termination is registered tightly enough that a
@@ -189,6 +219,9 @@ def acquire_library(
                     start_yaws=np.asarray((placed.entry.mean[6],)),
                     enforce_interface_terminal_state=True,
                 )
+                captured = result.execution_events[0]
+                forecast = captured["forecast"]
+                calibration = "module-calibrated"
                 segment = FlightSegment.from_jsonl(
                     log_path,
                     role=role,
@@ -198,8 +231,16 @@ def acquire_library(
                     direction=1,
                     origin_robot=owner,
                     immutable_hash=frozen_hash,
-                    logical_time=logical_time,
-                    result=result.to_dict(),
+                    logical_time=captured["logical_time"],
+                    result=result.to_dict() | {
+                        "predicted_exit_mean": forecast or None,
+                        "predicted_exit_covariance": np.reshape(captured["forecast_covariance"], (7, 7))
+                        if forecast else None,
+                        "command_admissible": captured["command_admissible"], "command": captured["command"],
+                        "session_id": captured["session_id"], "reset_id": captured["reset_id"],
+                        "calibration_version": calibration,
+                        "selected_record_id": captured["record_id"], "attempt_id": captured["attempt_id"],
+                    },
                 )
                 segments.append(segment)
                 attempt_rows.append({
@@ -208,16 +249,28 @@ def acquire_library(
                     "origin_robot": owner,
                     "role": role,
                     "attempt": attempt,
-                    "accepted_physical_candidate": bool(
-                        segment.success and segment.minimum_clearance >= compiler_config.minimum_clearance
-                    ),
+                    "accepted_physical_candidate": captured["verified"],
+                    "verification_reason": captured["verification_reason"],
                     **result.to_dict(),
                 })
-            compiled = compiler.compile(segments, variant=f"acq-{acquisition_seed}")
+            try:
+                compiled = compiler.compile(segments, variant=f"acq-{acquisition_seed}")
+            except ValueError as exc:
+                if "independent verified resets required" not in str(exc):
+                    raise
+                for row in attempt_rows[-len(segments):]:
+                    for event in row["execution_events"]:
+                        library.add_event(ExecutionEvent.from_dict(event))
+                compiler_rows.append(dict(policy_seed=policy_seed, acquisition_seed=acquisition_seed,
+                                          role=role, origin_robot=owner, record_id=None, provisional=True,
+                                          reason=str(exc)))
+                continue
             if not library.add_record(compiled.record):
                 raise RuntimeError(f"record rejected by frozen stack: {compiled.record.record_id}")
-            for event in compiled.events:
-                library.add_event(event)
+            for row, event in zip(attempt_rows[-len(segments):], compiled.events):
+                if event.event_id != row["execution_events"][0]["event_id"] or not library.add_event(event):
+                    raise RuntimeError("attempt identity changed during compilation")
+                row["execution_events"] = [event.to_dict()]
             compiler_rows.append({
                 "policy_seed": policy_seed,
                 "acquisition_seed": acquisition_seed,
@@ -259,7 +312,7 @@ def _initial_state(task: ReconfigurableTask) -> tuple[np.ndarray, np.ndarray, fl
 def _direct_record(task: ReconfigurableTask, frozen_hash: str, label: str) -> PlacedRecord:
     _, velocity, yaw = _initial_state(task)
     entry_state = np.concatenate((task.start, velocity, (yaw,)))
-    exit_state = np.concatenate((task.goal, np.zeros(3), (float(task.placement_yaws[-1]),)))
+    exit_state = goal_state(task)
     covariance = np.eye(7) * 0.1
     support = np.ones(7)
     record = ExperienceRecord(
@@ -268,7 +321,7 @@ def _direct_record(task: ReconfigurableTask, frozen_hash: str, label: str) -> Pl
         role=label,
         context=task.context,
         entry=InterfaceSummary(entry_state, covariance.copy(), support.copy(), 1),
-        command=CommandTemplate(np.asarray((task.goal,)), np.zeros(3), float(task.placement_yaws[-1]), "progress", 12.0),
+        command=CommandTemplate(np.asarray((task.goal,)), exit_state[3:6], float(exit_state[6]), "progress", 12.0),
         exit=InterfaceSummary(exit_state, covariance.copy(), support.copy(), 1),
         origin_robot="none",
         first_event_id="none",
@@ -300,37 +353,62 @@ def _equal_graph_path(library: CNMLibrary, task: ReconfigurableTask) -> tuple[li
 
     started = time.perf_counter()
     planner = CNMPlanner(library)
-    path: list[PlacedRecord] = []
-    checks = 0
-    accepted = 0
-    observed_edges = set(zip(ROLE_ORDER[:-1], ROLE_ORDER[1:]))
-    for role, anchor, key, yaw in zip(task.roles, task.anchors, task.structural_keys, task.placement_yaws):
-        candidates = planner.retrieve(role, key, task.context, 50.0)
-        if not candidates:
-            return [], {"supported": False, "reason": f"missing_role:{role}", "planning_time_ms": 1000 * (time.perf_counter() - started)}
-        # Topological memory has no terminal distribution.  It selects the
-        # shortest observed episode and tests only scalar spatial adjacency.
-        chosen = min(candidates, key=lambda item: (library.duration(item.record_id, task.context, 50.0), item.record_id))
-        placed = planner.place(chosen, anchor, 1, placement_yaw=yaw)
-        if path:
-            checks += 1
-            if (path[-1].record.role, placed.record.role) in observed_edges:
-                accepted += 1
-        path.append(placed)
-    supported = accepted == checks
-    diagnostics = {
-        "supported": supported,
-        "reason": "ok" if accepted == checks else "unobserved_topological_edge",
-        "connector_checks": checks,
-        "connector_accepted": accepted,
-        "interface_rejections": checks - accepted,
-        "planning_time_ms": 1000 * (time.perf_counter() - started),
-        "search_algorithm": "layered_scalar_shortest_path",
+    # Position-only layered shortest path on the same measured records.
+    # No manually supplied acquisition-order edges or held-out success labels.
+    checks = accepted = expanded = 0
+    remaining = library.config.retrieval_limit
+    frontier = [(0., (), [], task.start)]
+    reason = "ok"
+    if len(task.roles) > library.config.max_depth:
+        return [], {"supported": False, "reason": "maximum_chain_length"}
+    for layer, (role, anchor, key, yaw) in enumerate(zip(
+        task.roles, task.anchors, task.structural_keys, task.placement_yaws
+    )):
+        candidates = planner.retrieve(role, key, task.context, 50.)
+        candidates = candidates[:remaining // (len(task.roles)-layer)]
+        remaining -= len(candidates)
+        following = []
+        for record in candidates:
+            if expanded >= library.config.graph_node_budget:
+                break
+            expanded += 1
+            placed = planner.place(record, anchor, 1, placement_yaw=yaw)
+            options = []
+            for cost, ids, path, previous in frontier:
+                distance = float(np.linalg.norm(previous-placed.entry.mean[:3]))
+                checks += 1
+                if distance <= 0.35:
+                    accepted += 1
+                    options.append((cost+distance, ids, path))
+            if options:
+                cost, ids, path = min(options, key=lambda x: x[:2])
+                total = cost + library.duration(record.record_id, task.context, 50.)
+                following.append((total, (*ids, record.record_id), path+[placed], placed.exit.mean[:3]))
+        frontier = following
+        if not frontier:
+            reason = "no_spatial_edge" if candidates else f"missing_role:{role}"
+            break
+    frontier = [node for node in frontier if np.linalg.norm(node[-1]-task.goal) <= 0.35]
+    path = min(frontier, key=lambda x: x[:2])[2] if frontier else []
+    return path, {
+        "supported": bool(path), "reason": reason if reason != "ok" or path else "goal_region",
+        "expanded": expanded, "connector_checks": checks, "connector_accepted": accepted,
+        "interface_rejections": checks-accepted,
+        "planning_time_ms": 1000*(time.perf_counter()-started),
+        "search_algorithm": "layered_position_shortest_path",
     }
-    return (path if supported else []), diagnostics
 
 
-def plan_task(method: str, library: CNMLibrary, task: ReconfigurableTask) -> tuple[list[PlacedRecord], dict[str, Any]]:
+def goal_state(task):
+    points = MODULES[task.roles[-1]].world_waypoints(1)
+    v = points[-1] - points[-2]
+    v *= 0.68 / np.linalg.norm(v)
+    c, s = math.cos(task.placement_yaws[-1]), math.sin(task.placement_yaws[-1])
+    v = np.array(((c, -s, 0.), (s, c, 0.), (0., 0., 1.))) @ v
+    return np.r_[task.goal, v, math.atan2(v[1], v[0])]
+
+
+def plan_task(method: str, library: CNMLibrary, task: ReconfigurableTask, env=None, *, measured_start=None, logical_time=50.) -> tuple[list[PlacedRecord], dict[str, Any]]:
     if method == "frozen_policy":
         return [_direct_record(task, library.immutable_hash, "frozen_policy")], {
             "supported": True, "reason": "memory_free_local_goal", "planning_time_ms": 0.0,
@@ -348,14 +426,17 @@ def plan_task(method: str, library: CNMLibrary, task: ReconfigurableTask) -> tup
             task.structural_keys,
             direction=1,
             context=task.context,
-            logical_time=50.0,
-            initial_state=initial,
+            logical_time=logical_time,
+            initial_state=initial if measured_start is None else measured_start, goal_state=goal_state(task),
+            clearance_check=None if env is None else lambda p: bool(np.all(
+                env.center_clearance(p.waypoints) >= env.config.drone_radius)),
+            connector_clearance=None if env is None else env.segment_free,
             placement_yaws=task.placement_yaws,
         )
     raise KeyError(method)
 
 
-def replan_callback(library: CNMLibrary, task: ReconfigurableTask) -> ReplanCallback:
+def replan_callback(library: CNMLibrary, task: ReconfigurableTask, env=None, logical_time=50.) -> ReplanCallback:
     planner = CNMPlanner(library)
 
     def callback(
@@ -384,7 +465,11 @@ def replan_callback(library: CNMLibrary, task: ReconfigurableTask) -> ReplanCall
             task.structural_keys[completed:],
             direction=1,
             context=task.context,
-            logical_time=50.0 + 0.1 * completed,
+            logical_time=logical_time + (env.step_count * env.config.control_timestep if env else 0.1 * completed),
+            goal_state=goal_state(task),
+            clearance_check=None if env is None else lambda p: bool(np.all(
+                env.center_clearance(p.waypoints) >= env.config.drone_radius)),
+            connector_clearance=None if env is None else env.segment_free,
             predecessor=predecessor,
             predecessor_state=measured,
             placement_yaws=task.placement_yaws[completed:],
@@ -401,9 +486,15 @@ def execute_task(
     path: list[PlacedRecord],
     output: Path,
     trial_seed: int,
+    *,
+    write_back: bool = False,
+    logical_time: float = 50.,
 ) -> dict[str, Any]:
+    supported = bool(path)
     if not path:
-        return {"success": False, "physical_attempted": False}
+        path = [_direct_record(task, library.immutable_hash, "local_fallback")]
+    if not write_back:
+        library = copy.deepcopy(library)
     env = CNMSwarmEnv(
         EnvConfig(
             num_drones=1,
@@ -418,6 +509,13 @@ def execute_task(
     )
     try:
         _, velocity, yaw = _initial_state(task)
+        start = task.start + np.random.default_rng(trial_seed).normal(0., 0.018, size=3)
+        if method.startswith("cnm"):
+            path, current_query = plan_task("cnm", library, task, env,
+                                            measured_start=np.r_[start, velocity, yaw], logical_time=logical_time)
+            supported = bool(path)
+            if not path:
+                path = [_direct_record(task, library.immutable_hash, "local_fallback")]
         result = run_physical_rollout(
             env,
             EEFNavigator(model),
@@ -425,14 +523,15 @@ def execute_task(
             speed=0.86,
             max_steps=1800,
             waypoint_tolerance=0.34,
-            perturbation=RolloutPerturbation(action_noise=0.008, start_position_std=0.018),
+            perturbation=RolloutPerturbation(action_noise=0.008),
             seed=trial_seed,
             step_log=output / "telemetry" / "evaluation" / f"{task.task_id}_{method}.jsonl",
-            start_positions=np.asarray((task.start,)),
+            start_positions=np.asarray((start,)),
             start_velocities=np.asarray((velocity,)),
             start_yaws=np.asarray((yaw,)),
-            replan_callbacks=[replan_callback(library, task) if method.startswith("cnm") else None],
-            enforce_interface_terminal_state=method != "frozen_policy",
+            replan_callbacks=[replan_callback(library, task, env, logical_time) if method.startswith("cnm") and supported else None],
+            libraries=[library], logical_time=logical_time, contexts=[task.context], session_id=f"{task.task_id}-{method}-{trial_seed}",
+            enforce_interface_terminal_state=True,
             # The bridge controller converges to the registered entry
             # velocity within the same 0.35-s horizon.  A high position gain
             # overshoots the velocity support in curved module placements.
@@ -440,10 +539,14 @@ def execute_task(
             replan_query_tolerance=0.06,
             ordered_checkpoints=[np.stack(task.checkpoints)],
             checkpoint_tolerance=0.64,
-            stop_at_final_waypoint=True,
+            stop_at_final_waypoint=False,
+            goal_states=[goal_state(task)],
         )
         payload = result.to_dict()
         payload["physical_attempted"] = True
+        payload["local_fallback"] = not supported
+        if method.startswith("cnm"):
+            payload["measured_query"] = current_query
         payload["goal_error_m"] = float(np.linalg.norm(result.final_positions[0] - task.goal))
         return payload
     finally:
@@ -459,7 +562,7 @@ def evaluate_cell(
     output: Path,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    memory_bytes = len(json.dumps(library.to_dict(), sort_keys=True).encode("utf-8"))
+    memory_bytes = library.active_bytes()
     before = library.digest()
     for task in tasks:
         for method in METHODS:
@@ -467,6 +570,7 @@ def evaluate_cell(
             # Pair the reset and perturbation realization across methods.
             seed = _stable_seed("formal-eval", policy_seed, acquisition_run, task.task_id)
             physical = execute_task(model, library, task, method, path, output, seed)
+            diagnostics = physical.pop("measured_query", diagnostics)
             checks = int(diagnostics.get("connector_checks", 0))
             accepted = int(diagnostics.get("connector_accepted", 0))
             rows.append({
@@ -489,7 +593,7 @@ def evaluate_cell(
                 "connector_accepted": accepted,
                 "interface_rejections": int(diagnostics.get("interface_rejections", checks - accepted)),
                 "connector_yield": accepted / checks if checks else None,
-                "selected_records": "|".join(item.record.record_id for item in path),
+                "selected_records": "|".join(physical["selected_record_ids"][0]),
                 "memory_bytes": 0 if method == "frozen_policy" else memory_bytes,
                 "frozen_stack_sha256": library.immutable_hash,
                 "policy_weights_updated": False,
@@ -712,8 +816,8 @@ def deletion_interventions(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("runs/individual_cnm_reconfigurable_v1"))
-    parser.add_argument("--eef-run", type=Path, default=Path("runs/eef_training_efficiency_v5"))
+    parser.add_argument("--output", type=Path, default=Path("runs/depth_individual"))
+    parser.add_argument("--eef-run", type=Path, default=Path("runs/depth_s2"))
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--acquisition-attempts", type=int, default=5)
@@ -739,7 +843,7 @@ def main() -> None:
         )
     policy_seeds = POLICY_SEEDS[:1] if args.smoke else POLICY_SEEDS
     acquisition_seeds = ACQUISITION_SEEDS[:1] if args.smoke else ACQUISITION_SEEDS
-    tasks = reconfigurable_tasks()[:3] if args.smoke else reconfigurable_tasks()
+    tasks = tuple(reconfigurable_tasks()[i] for i in (0, 1, 7)) if args.smoke else reconfigurable_tasks()
     if args.policy_limit is not None:
         policy_seeds = policy_seeds[: args.policy_limit]
     if args.acquisition_limit is not None:
@@ -758,11 +862,12 @@ def main() -> None:
     started = time.perf_counter()
     for policy_seed in policy_seeds:
         model, payload = load_eef_checkpoint(
-            _checkpoint(args.eef_run, policy_seed), device=args.device, allow_source_rebind=True
+            _checkpoint(args.eef_run, policy_seed), device=args.device, allow_source_rebind=False
         )
         manifest = build_frozen_stack_manifest(
             policy_sha256=payload["immutable_sha256"],
             policy_config=model.config,
+            calibration_version=getattr(model.config, "calibration_version", "legacy-unavailable"),
             planner_config=planner_config,
             compiler_config=compiler_config,
         )
@@ -771,7 +876,7 @@ def main() -> None:
         for acquisition_seed in acquisition_seeds:
             cell_dir = args.output / "cells" / f"policy_{policy_seed}" / f"acq_{acquisition_seed}"
             bundle_path = cell_dir / "cell_results.json"
-            acquisition_attempts = 3 if args.smoke else args.acquisition_attempts
+            acquisition_attempts = args.acquisition_attempts
             cell_signature = hashlib.sha256(json.dumps({
                 "policy_seed": policy_seed,
                 "acquisition_seed": acquisition_seed,
@@ -803,8 +908,7 @@ def main() -> None:
             all_attempts.extend(attempts)
             all_compiler.extend(compiler)
             _write_json(cell_dir / "private_memory.json", library.to_dict())
-            # Each acquisition run is evaluated independently.  No pooled
-            # audit is included in the registered 5 x 3 estimates.
+            # Keep each acquisition history independent across test arrangements.
             cell_rows = evaluate_cell(
                 model, library, policy_seed, str(acquisition_seed), tasks, cell_dir
             )
@@ -844,12 +948,12 @@ def main() -> None:
                 "deletion_interventions": intervention_rows,
             })
 
-    _write_csv(args.output / "source_data" / "acquisition_attempts.csv", all_attempts)
-    _write_csv(args.output / "source_data" / "compiler_records.csv", all_compiler)
-    _write_csv(args.output / "source_data" / "heldout_first_attempts.csv", all_evaluation)
-    _write_csv(args.output / "source_data" / "growth_trials.csv", all_growth_trials)
-    _write_csv(args.output / "source_data" / "growth_summary.csv", all_growth_summary)
-    _write_csv(args.output / "source_data" / "deletion_interventions.csv", all_interventions)
+    _write_csv(args.output / "trials" / "acquisition_attempts.csv", all_attempts)
+    _write_csv(args.output / "trials" / "compiler_records.csv", all_compiler)
+    _write_csv(args.output / "trials" / "heldout_first_attempts.csv", all_evaluation)
+    _write_csv(args.output / "trials" / "growth_trials.csv", all_growth_trials)
+    _write_csv(args.output / "trials" / "growth_summary.csv", all_growth_summary)
+    _write_csv(args.output / "trials" / "deletion_interventions.csv", all_interventions)
     summary: dict[str, Any] = {"methods": {}}
     for method in METHODS:
         rows = [row for row in all_evaluation if row["method"] == method]

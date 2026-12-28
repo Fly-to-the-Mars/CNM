@@ -4,5 +4,5 @@ from .config import EnvConfig
 from .env import CNMSwarmEnv, EnvSnapshot
 
 __all__ = ["CNMSwarmEnv", "EnvConfig", "EnvSnapshot"]
-__version__ = "0.1.0"
+__version__ = "1.1.0"
 

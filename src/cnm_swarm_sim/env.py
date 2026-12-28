@@ -492,11 +492,72 @@ class CNMSwarmEnv(gym.Env):
         results = p.rayTestBatch(
             starts.reshape(-1, 3).tolist(),
             ends.reshape(-1, 3).tolist(),
-            numThreads=0,
+            numThreads=1,
             physicsClientId=self.client,
         )
         fractions = np.fromiter((hit[2] for hit in results), dtype=np.float64, count=n * r)
         return fractions.reshape(n, r).astype(np.float32)
+
+    def depth_image(self, camera_rays: np.ndarray, max_range: float) -> np.ndarray:
+        """Metric range on the same yaw-aligned pinhole grid as S2 training."""
+        n = len(self.pos)
+        rays = np.broadcast_to(camera_rays, (n, 192, 3)).copy()
+        yaw = self.rpy[:, 2, None]
+        x, y = rays[..., 0].copy(), rays[..., 1].copy()
+        rays[..., 0] = np.cos(yaw)*x - np.sin(yaw)*y
+        rays[..., 1] = np.sin(yaw)*x + np.cos(yaw)*y
+        offset = self.config.drone_radius + 0.015
+        starts = self.pos[:, None] + offset*rays
+        ends = self.pos[:, None] + max_range*rays
+        hits = p.rayTestBatch(starts.reshape(-1, 3).tolist(), ends.reshape(-1, 3).tolist(),
+                              numThreads=1, physicsClientId=self.client)
+        distances = np.fromiter((offset + h[2]*(max_range-offset) for h in hits), dtype=np.float32)
+        return distances.reshape(n, 1, 12, 16)
+
+    def center_clearance(self, positions=None):
+        """Distance to obstacle surfaces in the current scene, including the floor.
+
+        This is measurement geometry for the simulator, independent of ray offsets.
+        """
+        positions = self.pos if positions is None else np.atleast_2d(positions)
+        if getattr(self, "_geometry_scene", None) is not self.scenario_spec:
+            self._geometry_scene = self.scenario_spec
+            obstacles = self.scenario_spec.obstacles
+            self._centers = np.array([o.center for o in obstacles], dtype=float).reshape(-1, 3)
+            self._geometry_groups = []
+            for kind in (BoxObstacle, CylinderObstacle, SphereObstacle):
+                ids = [i for i, o in enumerate(obstacles) if isinstance(o, kind)]
+                if not ids:
+                    continue
+                group = [obstacles[i] for i in ids]
+                rotations = np.array([p.getMatrixFromQuaternion(p.getQuaternionFromEuler(
+                    getattr(o, "orientation", (0., 0., 0.)))) for o in group]).reshape(-1, 3, 3)
+                if kind is BoxObstacle:
+                    dimensions = np.array([o.half_extents for o in group])
+                elif kind is CylinderObstacle:
+                    dimensions = np.array([(o.radius, o.height/2) for o in group])
+                else:
+                    dimensions = np.array([o.radius for o in group])
+                self._geometry_groups.append((kind, ids, rotations, dimensions))
+        for i, body in self.dynamic_obstacle_ids.items():
+            self._centers[i] = p.getBasePositionAndOrientation(body, physicsClientId=self.client)[0]
+        result = positions[:, 2].copy()
+        for kind, ids, rotations, dims in self._geometry_groups:
+            relative = positions[:, None] - self._centers[ids]
+            local = np.einsum("nki,kij->nkj", relative, rotations)
+            if kind is SphereObstacle:
+                distance = np.linalg.norm(local, axis=2)-dims
+            else:
+                coords = np.abs(local) if kind is BoxObstacle else np.stack((
+                    np.linalg.norm(local[:, :, :2], axis=2), np.abs(local[:, :, 2])), axis=2)
+                distance = np.linalg.norm(np.maximum(coords-dims, 0.), axis=2)
+            result = np.minimum(result, distance.min(axis=1))
+        return np.maximum(result, 0.)
+
+    def segment_free(self, start, end):
+        count = int(np.ceil(np.linalg.norm(end-start)/0.05)) + 1
+        return bool(np.all(self.center_clearance(np.linspace(start, end, count))
+                           >= self.config.drone_radius+0.025))
 
     def _compute_observation(self) -> dict[str, np.ndarray]:
         assert self.scenario_spec is not None

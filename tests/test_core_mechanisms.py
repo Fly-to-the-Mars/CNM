@@ -35,6 +35,9 @@ def segment(index: int, offset: float = 0.0) -> FlightSegment:
         positions=positions, velocities=np.gradient(positions, axis=0) * 10.0,
         yaws=np.zeros(len(x)), actions=np.zeros((len(x), 4)), success=True,
         duration=0.8, minimum_clearance=0.3,
+        reset_id=f"reset-{index}", command_admissible=True,
+        predicted_exit_mean=np.array([1.0, 0.0, 1.2, 2.5, 0.0, 0.0, 0.0]),
+        predicted_exit_covariance=np.eye(7) * 0.01,
     )
 
 
