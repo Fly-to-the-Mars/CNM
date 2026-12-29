@@ -24,6 +24,9 @@ test = ["pytest>=8,<9", "torch>=2.4,<3"]
 [tool.setuptools]
 package-dir = {"" = "src"}
 
+[tool.setuptools.package-data]
+cnm_swarm_sim = ["replay.html"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

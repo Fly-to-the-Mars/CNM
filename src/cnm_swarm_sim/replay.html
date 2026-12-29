@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CNM · Swarm flight replay</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#09121f;color:#ecf3ff;font:14px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1560px;margin:auto;padding:clamp(14px,3vw,46px)}
+header,.bar,.controls,.switch,.intro{display:flex;align-items:center;gap:12px}
+header,.bar{justify-content:space-between}header{margin-bottom:22px}
+h1{font-size:clamp(23px,2.4vw,36px);line-height:1.15;letter-spacing:-.035em;margin:6px 0}
+h2{font-size:17px;margin:0}small,.meta{font-size:12px;color:#a3b6cd}
+.kicker{color:#6ee4ce;letter-spacing:.13em;font-size:11px;font-weight:700;text-transform:uppercase}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 327px;gap:18px}
+section,aside{border:1px solid #28394e;border-radius:14px;background:#101d2e;overflow:hidden}
+.bar{padding:15px 18px;flex-wrap:wrap;border-bottom:1px solid #29394e}
+.switch{gap:5px}button,select{font:inherit;color:#bdcfe7;background:#1b2e45;border:1px solid transparent;border-radius:6px;padding:6px 11px;cursor:pointer}
+button:hover,select:hover{border-color:#84b4ff}button.active,#play{background:#71ebd2;color:#05292b;font-weight:650}
+#play{min-width:70px}canvas{display:block;cursor:grab;touch-action:none;width:100%;height:clamp(365px,44vh,615px);background:radial-gradient(ellipse at 50% 48%,#172b43,#0b1728)}
+canvas:active{cursor:grabbing}.controls{padding:17px;flex-wrap:wrap;border-top:1px solid #29394e}
+input{flex:1;min-width:85px;accent-color:#6de8d0;cursor:pointer}#time{min-width:116px;font-size:13px}
+aside{padding:18px}aside p{margin:5px 0 12px;color:#a3b6cd;font-size:12px}
+.row{display:grid;grid-template-columns:1.35fr repeat(3,1fr);width:100%;align-items:center;gap:6px;text-align:center;padding:5px 4px;margin:1px 0;background:transparent;font-size:13px}
+.row span:first-child{text-align:left;font-weight:650}
+.row i{width:9px;height:9px;border-radius:50%;display:inline-block;margin:0 7px 0 4px;background:var(--color)}
+.row.on{background:#233951;border-color:var(--color)}
+.cell{background:#1a2f46;color:#cedef0;border:1px solid transparent;border-radius:5px;padding:3px 0;font-size:12px}
+.local{background:#134341;color:#7ff6d9}.absent{color:#718297}.now{border-color:#fff;color:white}
+#detail{border-top:1px solid #29394e;margin-top:12px;padding-top:11px;font-size:12px;color:#bae1ee}
+.stats{margin-top:18px;display:grid;grid-template-columns:repeat(6,1fr);padding:16px 0}
+.stats div{border-left:1px solid #29394e;padding:0 18px}.stats div:first-child{border:0}
+strong{display:block;font-size:clamp(17px,1.6vw,25px);margin-top:3px;white-space:nowrap}
+footer{color:#91a8c0;font-size:12px;padding:12px 1px}
+@media(max-width:1000px){.grid{grid-template-columns:minmax(0,1fr)}.stats{grid-template-columns:repeat(3,1fr);row-gap:16px}canvas{height:clamp(280px,50vw,460px)}}
+@media(max-width:600px){.stats{grid-template-columns:repeat(2,1fr)}header{align-items:start;flex-direction:column}.controls{gap:7px;padding:12px}#time{order:4}.bar{padding:12px}.switch{flex-wrap:wrap}button,select{padding:5px 8px}}
+</style>
+<main>
+<header><div><div class="kicker">Compositional Navigation Memory</div><h1 id="title"></h1><div id="mode" class="meta"></div></div>
+<button id="all">Show all robots</button></header>
+<div class="grid">
+<section>
+<div class="bar"><h2>Flight paths</h2><div class="switch"><button id="orbit" class="active">3D</button><button id="topview">Top</button><button id="side">Side</button><button id="trails">Full paths</button></div></div>
+<canvas id="view" aria-label="Replay of measured quadrotor positions"></canvas>
+<div class="controls"><button id="play">Play</button><input id="scrub" aria-label="Flight time" type="range" min="0" value="0" step="1"><span id="time"></span><select id="speed" aria-label="Speed"><option value=".5">0.5×</option><option selected value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select></div>
+</section>
+<aside>
+<h2>Maneuver sources</h2><p>Own = learned locally. Numbers identify the robot supplying each missing maneuver. Select a row to follow a robot.</p>
+<div class="row" id="columns"><span>Robot</span></div><div id="matrix"></div>
+<div id="detail"></div>
+</aside>
+</div>
+<section class="stats" id="stats"></section>
+<footer>Full episode totals · Drag to rotate, scroll to zoom, or press Space to pause. Outlined cells track active maneuvers. Feedback is returned after the flight.</footer>
+</main>
+<script>
+"use strict";
+const D=__CNM_FLIGHT__;
+const $=id=>document.getElementById(id), V=$('view'), ctx=V.getContext('2d'), tau=2*Math.PI;
+const N=D.size,F=D.frames,last=F.length-1,end=F[last][0];
+const palette=['#4cd5ff','#feaf5c','#67edba','#c49bff','#779dff','#ff7f91','#e1ed72','#e8a7de'];
+const robot=i=>'R'+String(i+1).padStart(2,'0');
+$('title').textContent=N+'-robot swarm flight';
+$('mode').textContent=(D.condition==='private_cnm'?'Private memories':'Selective sharing')+'   ·   Fixed policy   ·   '+D.task.split('_')[0]+'   ·   '+D.roles.join(' → ');
+const stats=[['CNM plans',D.planned+' / '+N],['Reached goal',D.success.filter(Boolean).length+' / '+N],['Min. separation',D.separation.toFixed(3)+' m'],['Collisions',D.collisions],['Records sent',D.transfers],['Events returned',D.returns]];
+for(const [k,v] of stats)$('stats').insertAdjacentHTML('beforeend','<div><small>'+k+'</small><strong>'+v+'</strong></div>');
+let selected=-1,idx=0,sec=0,playing=false,full=false,zoom=1,yaw=-.29,pitch=.48,drag=null,prev=0,frameId=0;
+$('columns').insertAdjacentHTML('beforeend',D.roles.map(x=>'<b>'+x+'</b>').join(''));
+const rows=D.sources.map((row,i)=>{
+ const b=document.createElement('button'); b.className='row';b.style.setProperty('--color',palette[i]);
+ b.innerHTML='<span><i></i>'+robot(i)+'</span>'+row.map(src=>'<span class="cell '+(src===i+1?'local':src?'':'absent')+'">'+(src===i+1?'Own':src?robot(src-1):'—')+'</span>').join('');
+ b.onclick=()=>{selected=selected===i?-1:i;draw()};$('matrix').appendChild(b);return b;
+});
+$('all').onclick=()=>{selected=-1;draw()};
+const scrub=$('scrub');scrub.max=last;
+const line=(points,c,w=1,fill=null)=>{
+ ctx.beginPath();points.forEach((p,i)=>i?ctx.lineTo(...p):ctx.moveTo(...p));
+ if(fill){ctx.closePath();ctx.fillStyle=fill;ctx.fill()}
+ ctx.strokeStyle=c;ctx.lineWidth=w;ctx.stroke()
+};
+function dot(p,r,fill,stroke=null,w=1){ctx.beginPath();ctx.arc(...p,r,0,tau);ctx.fillStyle=fill;ctx.fill();if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=w;ctx.stroke()}}
+function text(s,x,y,c='#a9bed7',font='12px system-ui',align='left'){
+ ctx.fillStyle=c;ctx.textAlign=align;ctx.font=font;ctx.fillText(s,x,y)
+}
+const clip=(x,a,b)=>Math.max(a,Math.min(b,x));
+const boxSigns=[[-1,-1],[-1,1],[1,1],[1,-1]];
+function draw(){
+ const W=V.clientWidth,H=V.clientHeight,ratio=Math.min(devicePixelRatio||1,2);
+ if(V.width!==Math.round(W*ratio)||V.height!==Math.round(H*ratio)){V.width=Math.round(W*ratio);V.height=Math.round(H*ratio)}
+ ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,W,H);
+ const cs=Math.cos(yaw),sn=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
+ const spanX=Math.abs(cs)*18+Math.abs(sn)*10,spanY=(Math.abs(sn)*18+Math.abs(cs)*10)*Math.abs(sp)+4.8*Math.abs(cp);
+ const unit=zoom*Math.min(.95*W/spanX,.90*H/spanY);
+ function project(p){
+  const x=p[0]+2.1,y=p[1]-.35,z=p[2]-1.8;
+  return [W/2+unit*(x*cs-y*sn),H/2-unit*((x*sn+y*cs)*sp+z*cp)]
+ }
+ function stroke(a,b,col,w){line([project(a),project(b)],col,w)}
+ for(let x=-11;x<=7;x++)stroke([x,-4,0],[x,5,0],'#284056',.65);
+ for(let y=-4;y<=5;y++)stroke([-11,y,0],[7,y,0],'#284056',.65);
+ for(const o of D.obstacles){
+  let [x,y,z]=o.center;if(Math.abs(y)>6||o.visible===false)continue;
+  let pts,h;
+  if(o.half_extents){
+   const [dx,dy,dz]=o.half_extents,angle=o.orientation[2],c=Math.cos(angle),s=Math.sin(angle);h=dz;
+   pts=boxSigns.map(([u,v])=>[x+u*dx*c-v*dy*s,clip(y+u*dx*s+v*dy*c,-4.6,5.1)]);
+  }else if(o.height){
+   h=o.height/2;pts=Array.from({length:12},(_,k)=>[x+o.radius*Math.cos(k*tau/12),y+o.radius*Math.sin(k*tau/12)])
+  }else{
+   const p=project(o.center),r=o.radius*unit;
+   const g=ctx.createRadialGradient(p[0]-r*.35,p[1]-r*.4,.1,...p,r);
+   g.addColorStop(0,'#6986a1');g.addColorStop(1,'#2c4359');dot(p,r,g,'#7491a9');continue;
+  }
+  const top=pts.map(p=>project([...p,z+h])),base=pts.map(p=>project([...p,z-h]));
+  for(let k=0;k<pts.length;k++){
+   let j=(k+1)%pts.length;
+   line([base[k],base[j],top[j],top[k]],'#779bb838',.5,'#779bb817')
+  }
+  line(top,'#90adc97a',.8,'#88afcf4f');
+ }
+ for(const [arr,name,offset] of [[D.start,'START',-12],[D.goal,'GOAL',15]]){
+  const p=project(arr.reduce((a,x)=>x.map((v,k)=>a[k]+v/N),[0,0,0]));
+  text(name,p[0]+offset,p[1]-32,'#dae9f8','bold 10px system-ui','center')
+ }
+ const agents=F[idx][1];
+ const sequence=[...agents.keys()].sort((a,b)=>a===selected?1:b===selected?-1:agents[a][2]-agents[b][2]);
+ for(let i of sequence){
+  const col=palette[i],active=selected===i||selected<0;
+  const path=[];for(let k=0;k<=(full?last:idx);k+=2)path.push(project(F[k][1][i]));
+  path.push(project(F[full?last:idx][1][i]));
+  ctx.globalAlpha=active ? .88 : .13;line(path,col,i===selected?3:1.65);ctx.globalAlpha=1;
+ }
+ for(let i of sequence){
+  const [x,y,z,a]=agents[i],p=project([x,y,z]),col=palette[i];
+  ctx.globalAlpha=selected<0||i===selected?1:.28;
+  if(selected===i){stroke([x,y,0],[x,y,z],col,1);text(robot(i),p[0],p[1]-15,col,'bold 13px system-ui','center')}
+  for(let k=0;k<4;k++){
+   let th=a+tau*(k+.5)/4,q=project([x+.107*Math.cos(th),y+.107*Math.sin(th),z]);
+   line([p,q],col,1.5);dot(q,Math.max(1,.055*unit),'#081726',col,1)
+  }
+  dot(p,Math.max(2.1,unit*.063),col,'#081426',.95);ctx.globalAlpha=1;
+ }
+ // A cross-section shows the true lateral and vertical separation, even in top view.
+ const inset=Math.min(134,W*.229,H*.355),cx=inset/2+14,cy=H-inset/2-12;
+ ctx.fillStyle='#0b1728ec';ctx.fillRect(12,H-inset-14,inset+4,inset+2);
+ text('Y / Z  ·  m',cx,H-inset+2,'#a6c0d9','10px system-ui','center');
+ const mean=k=>agents.reduce((s,p)=>s+p[k]/N,0),my=mean(1),mz=mean(2),sf=.57*inset;
+ for(const [x,y] of [[.42,0],[0,.31]])line([[cx-x*inset,cy+6-y*inset],[cx+x*inset,cy+6+y*inset]],'#344e66',.8);
+ for(let i of sequence){
+  const p=[cx+sf*(agents[i][1]-my),cy+6-sf*(agents[i][2]-mz)];
+  dot(p,inset*.07,palette[i],selected===i?'white':'#101d2e',1.2);
+  text(i+1,p[0],p[1]+3.5,'#071528','bold '+Math.max(8,inset*.076)+'px system-ui','center')
+ }
+ text('SIMULATION   /   '+(idx===last?(D.completed?'COMPLETED':'STOPPED'):playing?'PLAYING':'PAUSED'),16,23,'#9fbbcf','bold 10px system-ui');
+ for(let i=0;i<N;i++){
+  rows[i].classList.toggle('on',i===selected);
+  rows[i].setAttribute('aria-pressed',selected===i);
+  for(let k=0;k<D.roles.length;k++)rows[i].children[k+1].classList.toggle('now',k===agents[i][4])
+ }
+ const phase=i=>D.roles[agents[i][4]]||(agents[i][4]===-2?'Transition':'Fallback');
+ $('detail').textContent=selected<0?(D.returns?'Feedback meeting reuse criteria: '+D.verified+' / '+D.returns:'No feedback returned'):
+ robot(selected)+'  ·  '+phase(selected)+'  ·  Altitude '+agents[selected][2].toFixed(2)+' m';
+ scrub.value=idx;$('time').textContent=F[idx][0].toFixed(2)+' / '+end.toFixed(2)+' s';
+ $('play').textContent=playing?'Pause':idx===last?'Replay':'Play'
+}
+function tick(t){
+ if(!playing)return;
+ sec=Math.min(end,sec+Math.max(0,t-prev)*Number($('speed').value)/1000);prev=t;
+ idx=Math.round(sec*last/end);if(sec>=end)playing=false;draw();if(playing)frameId=requestAnimationFrame(tick)
+}
+function toggle(){
+ cancelAnimationFrame(frameId);
+ if(!playing&&idx===last){idx=0;sec=0}
+ playing=!playing;prev=performance.now();draw();if(playing)frameId=requestAnimationFrame(tick)
+}
+$('play').onclick=toggle;scrub.oninput=()=>{idx=Number(scrub.value);sec=F[idx][0];draw()};
+$('trails').onclick=()=>{full=!full;$('trails').classList.toggle('active',full);draw()};
+const presets={orbit:[-.29,.48],topview:[0,Math.PI/2],side:[0,0]};
+for(const id in presets)$(id).onclick=()=>{[yaw,pitch]=presets[id];zoom=1;for(const key in presets)$(key).classList.toggle('active',key===id);draw()};
+V.onpointerdown=e=>{drag=[e.clientX,e.clientY,yaw,pitch];V.setPointerCapture(e.pointerId)};
+V.onpointermove=e=>{if(!drag)return;yaw=drag[2]+(e.clientX-drag[0])*.009;pitch=clip(drag[3]+(e.clientY-drag[1])*.007,0,1.57);for(const key in presets)$(key).classList.remove('active');draw()};
+V.onpointerup=V.onpointercancel=()=>drag=null;
+V.onwheel=e=>{e.preventDefault();zoom=clip(zoom*Math.exp(-e.deltaY*.001),.65,3);draw()};
+window.onresize=draw;
+window.onkeydown=e=>{if(e.code==='Space'&&!e.repeat&&e.target===document.body){e.preventDefault();toggle()}};
+idx=last;sec=end;draw();
+</script>
+</html>

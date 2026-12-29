@@ -1,4 +1,4 @@
-"""Evaluate experience sharing among two, four or six robots with complementary histories."""
+"""Evaluate experience sharing among robots with complementary histories."""
 
 from __future__ import annotations
 
@@ -41,6 +41,8 @@ from .run_reconfigurable_individual_cnm import (
 
 
 TEAM_SIZES = (2, 4, 6)
+SUPPORTED_SIZES = (*TEAM_SIZES, 8)
+REQUEST_BUDGET = 48_000
 EPISODE_SEEDS = (7103, 8209, 9311)
 COLLECTIVE_TASK_IDS = (
     "R08_ACB_explicit",
@@ -87,6 +89,12 @@ def _shift_task(
 def _formation_offsets(team_size: int, task: ReconfigurableTask) -> np.ndarray:
     """Scene-registered lanes that respect each task's corridor width."""
 
+    if team_size == 8:
+        # Two columns and four flight levels. In A the suspended obstacle
+        # is on the positive-y side of the passage, so bias both lanes away.
+        lanes = (-0.235, 0.105) if "offset_gate_A" in task.roles else (-0.18, 0.18)
+        return np.asarray([(0., y, z) for z in (-0.57, -0.19, 0.19, 0.57) for y in lanes])
+
     # In R14, 0.40 m between lane centers keeps both vehicles clear of the pillar.
     if task.task_id == "R14_CDB_position_shift":
         if team_size == 2:
@@ -127,8 +135,6 @@ def _partition_histories(
     """Give each actual acquisition source an incomplete private history."""
 
     histories: list[CNMLibrary] = []
-    audit: list[dict[str, Any]] = []
-    assignments = [_shift_task(task, offset) for offset in _formation_offsets(team_size, task)]
     role_holders: dict[str, int] = {}
     for role_index, role in enumerate(task.roles):
         role_holders[role] = role_index % team_size
@@ -137,7 +143,9 @@ def _partition_histories(
         allowed = {role for role, holder in role_holders.items() if holder == robot_index}
         if not allowed:
             # Extra robots retain a real, incomplete single-role history.
-            allowed = {ROLE_ORDER[0]}
+            # Reserve the second role for the source-withholding control.
+            other_roles = (task.roles[0], *task.roles[2:])
+            allowed = {other_roles[robot_index % len(other_roles)] if team_size == 8 else ROLE_ORDER[0]}
         source.delete_records(
             [record_id for record_id, record in source.records.items() if record.role not in allowed],
             reason="registered_complementary_partition",
@@ -146,10 +154,17 @@ def _partition_histories(
         # A partition cannot retain hidden logs for another robot's history.
         source.events = {eid: e for eid, e in source.events.items() if e.record_id in source.records}
         histories.append(source)
-        audit.append({
-            "robot": source.owner_robot,
-            "private_roles": "+".join(sorted({record.role for record in source.records.values()})),
-        })
+    withheld_source = histories[role_holders[task.roles[1]]].owner_robot
+    return histories, check_complementarity(histories, task), withheld_source
+
+
+def check_complementarity(histories: list[CNMLibrary], task: ReconfigurableTask) -> list[dict[str, Any]]:
+    """Probe each history and the union on every lane without distributing the pool."""
+    team_size = len(histories)
+    assignments = [_shift_task(task, offset) for offset in _formation_offsets(team_size, task)]
+    audit = [{"robot": source.owner_robot,
+              "private_roles": "+".join(sorted({record.role for record in source.records.values()}))}
+             for source in histories]
     pool = _pool(histories, "union_audit")
     env = _scene(task, team_size)
     try:
@@ -163,10 +178,7 @@ def _partition_histories(
                        union_support=union, union_reason=union_reasons)
     finally:
         env.close()
-    withheld_role = task.roles[1]
-    withheld_holder = role_holders[withheld_role]
-    withheld_source = histories[withheld_holder].owner_robot
-    return histories, audit, withheld_source
+    return audit
 
 
 def _pool(libraries: list[CNMLibrary], owner: str) -> CNMLibrary:
@@ -282,7 +294,7 @@ def _request_records(env, histories, private, task, condition, withheld_source):
             continue
         planner = CNMPlanner(recipient)
         known = set(recipient.records)
-        remaining = 48_000
+        remaining = REQUEST_BUDGET
         keys = dict(zip(query.roles, query.structural_keys))
         missing = {r for r in query.roles if not planner.retrieve(r, keys[r], query.context, 50.)}
         # If every role exists, the gap is a connection or end constraint.
@@ -363,6 +375,8 @@ def _execute_team(
     episode_seed: int,
     output: Path,
 ) -> tuple[dict[str, Any], list[ReconfigurableTask]]:
+    if len(histories) != team_size or len({h.owner_robot for h in histories}) != team_size:
+        raise ValueError("each team member needs its own memory and unique owner")
     robot_tasks = [_shift_task(task, offset) for offset in _formation_offsets(team_size, task)]
     env = _scene(task, team_size, model.config.ray_count)
     try:
@@ -629,7 +643,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--policy-limit", type=int)
     parser.add_argument("--episode-limit", type=int)
-    parser.add_argument("--team-limit", type=int)
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument("--team-limit", type=int)
+    size.add_argument("--team-size", type=int, choices=SUPPORTED_SIZES,
+                      help="Run one team size. The default schedule uses 2, 4 and 6.")
     return parser.parse_args()
 
 
@@ -641,6 +658,8 @@ def main() -> None:
     episodes = EPISODE_SEEDS[:1] if args.smoke else EPISODE_SEEDS
     if args.policy_limit is not None:
         policies = policies[: args.policy_limit]
+    if args.team_size is not None:
+        team_sizes = (args.team_size,)
     if args.team_limit is not None:
         team_sizes = team_sizes[: args.team_limit]
     if args.episode_limit is not None:
